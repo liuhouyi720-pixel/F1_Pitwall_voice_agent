@@ -1,19 +1,33 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import type { ConversationStatus } from '@elevenlabs/react';
+import type { ProactiveEventItem } from '../types/telemetry';
 
-export const RACE_EVENTS: Record<number, string> = {
-  19: '[RACE EVENT] Light rain hitting Turn 15, track getting slippery. Warn the driver in under 15 words.',
-  33: '[RACE EVENT] Teammate George Russell has retired from the race with a water system issue. Inform the driver calmly in under 15 words.',
-  38: '[RACE EVENT] Track is drying rapidly, ideal window for Soft slicks. Call the driver to box this lap in under 15 words.',
-  49: '[RACE EVENT] 3 laps remaining, Verstappen on Hards is closing fast at 2.2 seconds behind. Give a short motivational update in under 15 words.',
-};
-
-export const RACE_EVENT_LAPS = Object.keys(RACE_EVENTS)
-  .map(Number)
-  .sort((a, b) => a - b);
+export const DEFAULT_PROACTIVE_EVENTS: ProactiveEventItem[] = [
+  {
+    lap: 19,
+    prompt: '[RACE EVENT] Light rain hitting Turn 15, track getting slippery. Warn the driver in under 15 words.',
+  },
+  {
+    lap: 33,
+    prompt:
+      '[RACE EVENT] Teammate George Russell has retired from the race with a water system issue. Inform the driver calmly in under 15 words.',
+  },
+  {
+    lap: 38,
+    prompt:
+      '[RACE EVENT] Track is drying rapidly, ideal window for Soft slicks. Call the driver to box this lap in under 15 words.',
+  },
+  {
+    lap: 49,
+    prompt:
+      '[RACE EVENT] 3 laps remaining, Verstappen on Hards is closing fast at 2.2 seconds behind. Give a short motivational update in under 15 words.',
+  },
+];
 
 interface UseRaceRadioOptions {
+  raceId: string;
   currentLap: number;
+  proactiveEvents: ProactiveEventItem[];
   status: ConversationStatus;
   isSpeaking: boolean;
   sendUserMessage: (text: string) => void;
@@ -21,28 +35,46 @@ interface UseRaceRadioOptions {
 }
 
 export function useRaceRadio({
+  raceId,
   currentLap,
+  proactiveEvents,
   status,
   isSpeaking,
   sendUserMessage,
   onProactiveTrigger,
 }: UseRaceRadioOptions) {
-  const triggeredLapsRef = useRef<Set<number>>(new Set());
+  const triggeredEventsRef = useRef<Set<number>>(new Set());
   const prevLapRef = useRef<number>(currentLap);
+  const prevRaceIdRef = useRef<string>(raceId);
   const onProactiveTriggerRef = useRef(onProactiveTrigger);
+
+  const eventMap = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const ev of proactiveEvents) {
+      map.set(ev.lap, ev.prompt);
+    }
+    return map;
+  }, [proactiveEvents]);
 
   useEffect(() => {
     onProactiveTriggerRef.current = onProactiveTrigger;
   }, [onProactiveTrigger]);
 
   const resetTriggeredEvents = useCallback(() => {
-    triggeredLapsRef.current.clear();
+    triggeredEventsRef.current.clear();
   }, []);
 
   useEffect(() => {
-    // Clear triggered history if user scrubs backward to replay the race
+    // Clear triggered history when switching races or scrubbing backward to replay
+    if (raceId !== prevRaceIdRef.current) {
+      triggeredEventsRef.current.clear();
+      prevRaceIdRef.current = raceId;
+      prevLapRef.current = currentLap;
+      return;
+    }
+
     if (currentLap < prevLapRef.current) {
-      triggeredLapsRef.current.clear();
+      triggeredEventsRef.current.clear();
     }
     prevLapRef.current = currentLap;
 
@@ -50,22 +82,22 @@ export function useRaceRadio({
       return;
     }
 
-    const eventPrompt = RACE_EVENTS[currentLap];
-    if (!eventPrompt || triggeredLapsRef.current.has(currentLap)) {
+    const eventPrompt = eventMap.get(currentLap);
+    if (!eventPrompt || triggeredEventsRef.current.has(currentLap)) {
       return;
     }
 
-    triggeredLapsRef.current.add(currentLap);
-    console.log(`[Proactive Radio] Triggering Lap ${currentLap}:`, eventPrompt);
+    triggeredEventsRef.current.add(currentLap);
+    console.log(`[Proactive Radio] Triggering ${raceId} Lap ${currentLap}:`, eventPrompt);
 
     try {
       sendUserMessage(eventPrompt);
       onProactiveTriggerRef.current?.(currentLap, eventPrompt);
     } catch (err) {
       console.warn('[Proactive Radio] Failed to send event prompt:', err);
-      triggeredLapsRef.current.delete(currentLap);
+      triggeredEventsRef.current.delete(currentLap);
     }
-  }, [currentLap, status, isSpeaking, sendUserMessage]);
+  }, [raceId, currentLap, eventMap, status, isSpeaking, sendUserMessage]);
 
   return {
     resetTriggeredEvents,

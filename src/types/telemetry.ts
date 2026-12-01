@@ -21,7 +21,8 @@ export interface PitExitCar {
   driver_code: string;
   driver_number: number;
   position: number;
-  gap_behind_ham_s: number;
+  gap_behind_driver_s?: number;
+  gap_behind_ham_s?: number;
   delta_to_pit_exit_s: number;
   rejoin_status: string;
   tyre_compound: string;
@@ -33,17 +34,23 @@ export interface TrackCar {
   driver_number: number;
   position: number;
   gap_to_leader_s: number;
-  gap_to_ham_s: number;
+  gap_to_driver_s?: number;
+  gap_to_ham_s?: number;
   tyre_compound: string;
   tyre_age: number;
   team_color: string;
-  is_hamilton: boolean;
+  is_focus_driver?: boolean;
+  is_hamilton?: boolean;
   last_lap_time?: string | null;
 }
 
 export interface RaceLapTelemetry {
   race_name: string;
+  circuit_name?: string;
   driver: string;
+  driver_code?: string;
+  driver_number?: number;
+  team?: string;
   lap_number: number;
   race_time: string;
   position: number | null;
@@ -72,6 +79,10 @@ export interface RecentLapTrendItem {
 }
 
 export type AgentTelemetrySnapshot = Omit<RaceLapTelemetry, 'track_cars'> & {
+  circuit_name: string;
+  driver_code: string;
+  driver_number: number;
+  team: string;
   recent_laps_trend: RecentLapTrendItem[];
 };
 
@@ -80,14 +91,99 @@ export interface TrackPoint {
   y: number;
 }
 
-export interface TrackLocationPayload {
-  circuit: string;
-  source: string;
-  viewBox: string;
-  points: TrackPoint[];
-  pit_box?: TrackPoint;
-  pit_lane?: TrackPoint[];
+export interface RaceMeta {
+  id: string;
+  race_name: string;
+  circuit_name: string;
+  driver: string;
+  driver_code: string;
+  driver_number: number;
+  team: string;
+  team_color?: string;
+  pit_loss_seconds: number;
+  default_lap?: number;
+  total_laps?: number;
+  track_source?: string;
 }
+
+export interface RaceAnchorPoint {
+  id: string;
+  title: string;
+  subtitle: string;
+  lap: number;
+  accentClass: string;
+}
+
+export interface ProactiveEventItem {
+  lap: number;
+  prompt: string;
+}
+
+export interface RaceDatasetPayload {
+  meta: RaceMeta;
+  track_coordinates: TrackPoint[];
+  highlight_anchors: RaceAnchorPoint[];
+  proactive_events: ProactiveEventItem[];
+  laps: RaceLapTelemetry[];
+}
+
+export interface RaceCatalogItem {
+  id: string;
+  label: string;
+  race_name: string;
+  circuit_name: string;
+  driver: string;
+  driver_code: string;
+  driver_number: number;
+}
+
+export const RACE_CATALOG: RaceCatalogItem[] = [
+  {
+    id: '2024_british',
+    label: '2024 British GP · Silverstone',
+    race_name: '2024 British GP',
+    circuit_name: 'Silverstone',
+    driver: 'Lewis Hamilton',
+    driver_code: 'HAM',
+    driver_number: 44,
+  },
+  {
+    id: '2024_brazil',
+    label: '2024 São Paulo GP · Interlagos',
+    race_name: '2024 São Paulo GP',
+    circuit_name: 'Interlagos',
+    driver: 'Max Verstappen',
+    driver_code: 'VER',
+    driver_number: 1,
+  },
+  {
+    id: '2023_singapore',
+    label: '2023 Singapore GP · Marina Bay',
+    race_name: '2023 Singapore GP',
+    circuit_name: 'Marina Bay',
+    driver: 'Carlos Sainz',
+    driver_code: 'SAI',
+    driver_number: 55,
+  },
+  {
+    id: '2024_italy',
+    label: '2024 Italian GP · Monza',
+    race_name: '2024 Italian GP',
+    circuit_name: 'Monza',
+    driver: 'Charles Leclerc',
+    driver_code: 'LEC',
+    driver_number: 16,
+  },
+  {
+    id: '2024_canada',
+    label: '2024 Canadian GP · Montreal',
+    race_name: '2024 Canadian GP',
+    circuit_name: 'Montreal',
+    driver: 'Lando Norris',
+    driver_code: 'NOR',
+    driver_number: 4,
+  },
+];
 
 export const BUILTIN_SILVERSTONE_POINTS: TrackPoint[] = [
   { x: 455, y: 828 }, { x: 520, y: 795 }, { x: 585, y: 760 }, { x: 642, y: 725 },

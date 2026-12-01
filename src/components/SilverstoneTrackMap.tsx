@@ -154,6 +154,9 @@ function samplePointAtProgress(
 }
 
 interface SilverstoneTrackMapProps {
+  circuitName?: string;
+  driverCode?: string;
+  driverNumber?: number;
   trackPoints: TrackPoint[];
   pitLanePoints?: TrackPoint[];
   pitBoxPoint?: TrackPoint | null;
@@ -171,6 +174,9 @@ interface SilverstoneTrackMapProps {
 }
 
 export function SilverstoneTrackMap({
+  circuitName = 'Silverstone GP',
+  driverCode = 'HAM',
+  driverNumber = 44,
   trackPoints,
   pitLanePoints = [],
   pitBoxPoint = null,
@@ -208,7 +214,7 @@ export function SilverstoneTrackMap({
     return samplePointAtProgress(metrics, 0.015);
   }, [metrics, pitBoxPoint, pitLanePoints]);
 
-  const refLapSec = Math.max(82, lapDurationSeconds || 94);
+  const refLapSec = Math.max(70, lapDurationSeconds || 94);
   const startFinishPos = useMemo(() => samplePointAtProgress(metrics, 0), [metrics]);
   const pitExitFraction = ((hamLapFraction - pitLossSeconds / refLapSec) % 1 + 1) % 1;
   const pitExitPos = useMemo(
@@ -218,14 +224,17 @@ export function SilverstoneTrackMap({
 
   const positionedCars = useMemo(() => {
     return cars.map((car, index) => {
-      // Positive gap_to_ham_s = car is behind HAM (earlier on the track loop)
-      // Negative gap_to_ham_s = car is ahead of HAM (further along the track loop)
-      const carFraction = hamLapFraction - car.gap_to_ham_s / refLapSec;
+      const isFocus = Boolean(car.is_focus_driver ?? car.is_hamilton);
+      const gapToDriver = car.gap_to_driver_s ?? car.gap_to_ham_s ?? 0;
+      // Positive gap = car is behind focus driver (earlier on the track loop)
+      // Negative gap = car is ahead of focus driver (further along the track loop)
+      const carFraction = hamLapFraction - gapToDriver / refLapSec;
       const pt = samplePointAtProgress(metrics, carFraction);
       const offsetSign = index % 2 === 0 ? 1 : -1;
-      const offsetDist = car.is_hamilton ? 21 : 15;
+      const offsetDist = isFocus ? 21 : 15;
       return {
         ...car,
+        isFocus,
         x: pt.x,
         y: pt.y,
         labelX: pt.x + pt.nx * offsetDist * offsetSign,
@@ -234,8 +243,10 @@ export function SilverstoneTrackMap({
     });
   }, [cars, hamLapFraction, metrics, refLapSec]);
 
-  const otherCars = positionedCars.filter((c) => !c.is_hamilton);
-  const hamCar = positionedCars.find((c) => c.is_hamilton);
+  const otherCars = positionedCars.filter((c) => !c.isFocus);
+  const hamCar = positionedCars.find((c) => c.isFocus);
+  const pitWindowLow = (pitLossSeconds - 2.5).toFixed(1).replace(/\.0$/, '');
+  const pitWindowHigh = (pitLossSeconds + 2.5).toFixed(1).replace(/\.0$/, '');
 
   return (
     <div className="rounded-2xl bg-[#0D111A] border border-zinc-800/90 p-4 sm:p-5 flex flex-col justify-between relative overflow-hidden h-full min-h-[540px] lg:min-h-[590px]">
@@ -253,7 +264,7 @@ export function SilverstoneTrackMap({
       <div className="relative z-10 flex flex-wrap items-start justify-between gap-3">
         <div>
           <div className="flex items-center gap-2 text-[11px] font-bold tracking-[0.2em] uppercase text-[#00D2BE]">
-            <span>LIVE TRACK RADAR · SILVERSTONE GP</span>
+            <span>LIVE TRACK RADAR · {circuitName.toUpperCase()}</span>
             <span className="text-zinc-600">•</span>
             <span className="text-zinc-400">20 CARS</span>
           </div>
@@ -338,7 +349,7 @@ export function SilverstoneTrackMap({
           preserveAspectRatio="xMidYMid meet"
           className="w-full h-full select-none overflow-visible"
           role="img"
-          aria-label="Silverstone Horizontal Top-Down Track Map with 20 F1 Cars"
+          aria-label={`${circuitName} Horizontal Top-Down Track Map with 20 F1 Cars`}
         >
           <defs>
             <filter id="hamGlow" x="-60%" y="-60%" width="220%" height="220%">
@@ -573,7 +584,7 @@ export function SilverstoneTrackMap({
                 dominantBaseline="middle"
                 className="fill-zinc-950 font-mono text-[14px] font-black"
               >
-                HAM
+                {driverCode}
               </text>
             </g>
           )}
@@ -584,7 +595,9 @@ export function SilverstoneTrackMap({
       <div className="relative z-10 rounded-xl bg-[#090B10]/90 border border-zinc-800/80 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex items-center gap-2">
           <span className="inline-block w-2.5 h-2.5 rounded-full bg-lime-400 shadow-[0_0_8px_#a3e635]" />
-          <span className="font-bold text-lime-300">HAM (#44)</span>
+          <span className="font-bold text-lime-300">
+            {driverCode} (#{driverNumber})
+          </span>
           <span className="text-zinc-600">|</span>
           <span className="text-zinc-400">
             Pit Loss: <strong className="text-amber-300 font-mono">{pitLossSeconds}s</strong>
@@ -596,20 +609,23 @@ export function SilverstoneTrackMap({
             <>
               <span className="inline-flex items-center gap-1 text-amber-300 font-semibold">
                 <AlertTriangle className="w-3.5 h-3.5" />
-                Pit-Exit Traffic (18–23s):
+                Pit-Exit Traffic ({pitWindowLow}–{pitWindowHigh}s):
               </span>
-              {carsAroundPitExit.map((c) => (
-                <span
-                  key={c.driver_number}
-                  className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-200 font-mono text-[11px]"
-                >
-                  P{c.position} {c.driver_code} (+{c.gap_behind_ham_s.toFixed(1)}s)
-                </span>
-              ))}
+              {carsAroundPitExit.map((c) => {
+                const gapVal = c.gap_behind_driver_s ?? c.gap_behind_ham_s ?? 0;
+                return (
+                  <span
+                    key={c.driver_number}
+                    className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-200 font-mono text-[11px]"
+                  >
+                    P{c.position} {c.driver_code} (+{gapVal.toFixed(1)}s)
+                  </span>
+                );
+              })}
             </>
           ) : (
             <span className="text-emerald-300/90 font-medium">
-              Clean Pit Window (No traffic in 18–23s exit zone)
+              Clean Pit Window (No traffic in {pitWindowLow}–{pitWindowHigh}s exit zone)
             </span>
           )}
         </div>

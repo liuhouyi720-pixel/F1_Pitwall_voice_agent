@@ -3,6 +3,8 @@ import { Trophy } from 'lucide-react';
 import type { TrackCar } from '../types/telemetry';
 
 interface PointsLeaderboardProps {
+  driverCode?: string;
+  driverNumber?: number;
   cars: TrackCar[];
   previousCars?: TrackCar[];
   lapNumber: number;
@@ -70,6 +72,8 @@ function formatLeaderGap(gapSeconds: number, position: number): string {
 }
 
 export function PointsLeaderboard({
+  driverCode = 'HAM',
+  driverNumber = 44,
   cars,
   previousCars = [],
   lapNumber,
@@ -135,10 +139,10 @@ export function PointsLeaderboard({
           </span>
         </div>
 
-        {/* Compact #44 HAM Pit Wall Strategy Strip */}
+        {/* Compact Focus Driver Pit Wall Strategy Strip */}
         <div className="rounded-xl bg-[#121826] border border-zinc-800/80 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2">
-            <span className="font-black text-lime-300">HAM</span>
+            <span className="font-black text-lime-300">{driverCode}</span>
             <span className="font-black tabular-nums text-white">P{hamPosition ?? '-'}</span>
             {hamDelta !== 0 && (
               <span
@@ -195,6 +199,7 @@ export function PointsLeaderboard({
           ) : (
             topTen.map((car) => {
               const tyre = getTyreBadge(car.tyre_compound);
+              const isFocus = Boolean(car.is_focus_driver ?? car.is_hamilton);
               const isLeader = car.position === 1;
               const isFastest = car.driver_number === fastestDriverNumber;
               const prevPos = prevPosByDriver.get(car.driver_number);
@@ -205,7 +210,7 @@ export function PointsLeaderboard({
                 <div
                   key={car.driver_number}
                   className={`grid grid-cols-[38px_1fr_62px_82px_84px] items-center px-2.5 py-2 rounded-lg transition-colors ${
-                    car.is_hamilton
+                    isFocus
                       ? 'bg-[#00D2BE]/12 ring-1 ring-[#00D2BE]/40'
                       : isLeader
                       ? 'bg-zinc-900/70'
@@ -216,7 +221,7 @@ export function PointsLeaderboard({
                   <div className="flex items-center gap-1">
                     <span
                       className={`w-6 text-center font-black tabular-nums text-sm ${
-                        car.is_hamilton
+                        isFocus
                           ? 'text-lime-300'
                           : isLeader
                           ? 'text-amber-300'
@@ -235,14 +240,14 @@ export function PointsLeaderboard({
                     />
                     <span
                       className={`font-black tracking-wide text-sm ${
-                        car.is_hamilton ? 'text-white' : 'text-zinc-100'
+                        isFocus ? 'text-white' : 'text-zinc-100'
                       }`}
                     >
                       {car.driver_code}
                     </span>
-                    {car.is_hamilton && (
+                    {isFocus && (
                       <span className="px-1.5 py-0.5 rounded bg-lime-400/20 border border-lime-400/40 text-lime-300 text-[9px] font-black leading-none">
-                        #44
+                        #{driverNumber}
                       </span>
                     )}
                     {posDelta !== 0 && (
@@ -291,7 +296,7 @@ export function PointsLeaderboard({
                       className={
                         isFastest
                           ? 'text-purple-300 font-black'
-                          : car.is_hamilton
+                          : isFocus
                           ? 'text-lime-200 font-bold'
                           : 'text-zinc-300'
                       }

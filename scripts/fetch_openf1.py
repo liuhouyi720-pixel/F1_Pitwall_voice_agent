@@ -1,15 +1,23 @@
 """
-Fetch and clean 2024 British Grand Prix (Silverstone) telemetry for Lewis Hamilton (#44)
-and all 20 drivers from the public OpenF1 API into public/race_data.json and
-public/track_location.json.
+Batch fetch and clean telemetry for 5 classic F1 races from the public OpenF1 API
+into unified JSON files under public/races/<race_id>.json.
+
+Races:
+  1. 2024_british   - 2024 British GP (Silverstone)   | Lewis Hamilton (#44)
+  2. 2024_brazil    - 2024 São Paulo GP (Interlagos)  | Max Verstappen (#1)
+  3. 2023_singapore - 2023 Singapore GP (Marina Bay)  | Carlos Sainz (#55)
+  4. 2024_italy     - 2024 Italian GP (Monza)         | Charles Leclerc (#16)
+  5. 2024_canada    - 2024 Canadian GP (Montreal)     | Lando Norris (#4)
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import ssl
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -18,34 +26,63 @@ from pathlib import Path
 from typing import Any
 
 BASE_URL = "https://api.openf1.org/v1"
-DRIVER_NUMBER = 44
-RACE_NAME = "2024 British GP"
-DRIVER_NAME = "Lewis Hamilton"
-TOTAL_LAPS = 52
-PIT_LOSS_SECONDS = 20.5
-REQUEST_TIMEOUT = 25
-LOCATION_TIMEOUT = 18
+REQUEST_TIMEOUT = 30
+LOCATION_TIMEOUT = 20
 
-# Standard Silverstone GP circuit closed-loop coordinates (normalized 0..1000 space,
-# clockwise: Hamilton Straight -> Abbey -> Village -> The Loop -> Wellington Straight
-# -> Brooklands -> Luffield -> Woodcote -> Copse -> Maggotts/Becketts/Chapel
-# -> Hangar Straight -> Stowe -> Vale -> Club).
-SILVERSTONE_FALLBACK_POINTS: list[dict[str, float]] = [
-    {"x": 455, "y": 828}, {"x": 520, "y": 795}, {"x": 585, "y": 760}, {"x": 642, "y": 725},
-    {"x": 672, "y": 688}, {"x": 668, "y": 645}, {"x": 638, "y": 612}, {"x": 592, "y": 592},
-    {"x": 562, "y": 562}, {"x": 558, "y": 522}, {"x": 585, "y": 495}, {"x": 622, "y": 498},
-    {"x": 634, "y": 532}, {"x": 614, "y": 566}, {"x": 572, "y": 582}, {"x": 510, "y": 560},
-    {"x": 438, "y": 530}, {"x": 365, "y": 498}, {"x": 298, "y": 470}, {"x": 255, "y": 445},
-    {"x": 248, "y": 405}, {"x": 276, "y": 376}, {"x": 318, "y": 376}, {"x": 356, "y": 398},
-    {"x": 388, "y": 428}, {"x": 424, "y": 442}, {"x": 458, "y": 425}, {"x": 482, "y": 390},
-    {"x": 512, "y": 356}, {"x": 558, "y": 332}, {"x": 612, "y": 324}, {"x": 666, "y": 330},
-    {"x": 715, "y": 320}, {"x": 756, "y": 292}, {"x": 798, "y": 266}, {"x": 836, "y": 284},
-    {"x": 850, "y": 328}, {"x": 830, "y": 374}, {"x": 808, "y": 420}, {"x": 788, "y": 468},
-    {"x": 768, "y": 518}, {"x": 746, "y": 568}, {"x": 725, "y": 616}, {"x": 715, "y": 664},
-    {"x": 724, "y": 712}, {"x": 745, "y": 752}, {"x": 732, "y": 794}, {"x": 692, "y": 818},
-    {"x": 642, "y": 826}, {"x": 588, "y": 844}, {"x": 532, "y": 866}, {"x": 476, "y": 872},
-    {"x": 436, "y": 856},
-]
+# Standard closed-loop fallback circuit coordinates (0..1000 normalized SVG space)
+CIRCUIT_FALLBACK_POINTS: dict[str, list[dict[str, float]]] = {
+    "2024_british": [
+        {"x": 455, "y": 828}, {"x": 520, "y": 795}, {"x": 585, "y": 760}, {"x": 642, "y": 725},
+        {"x": 672, "y": 688}, {"x": 668, "y": 645}, {"x": 638, "y": 612}, {"x": 592, "y": 592},
+        {"x": 562, "y": 562}, {"x": 558, "y": 522}, {"x": 585, "y": 495}, {"x": 622, "y": 498},
+        {"x": 634, "y": 532}, {"x": 614, "y": 566}, {"x": 572, "y": 582}, {"x": 510, "y": 560},
+        {"x": 438, "y": 530}, {"x": 365, "y": 498}, {"x": 298, "y": 470}, {"x": 255, "y": 445},
+        {"x": 248, "y": 405}, {"x": 276, "y": 376}, {"x": 318, "y": 376}, {"x": 356, "y": 398},
+        {"x": 388, "y": 428}, {"x": 424, "y": 442}, {"x": 458, "y": 425}, {"x": 482, "y": 390},
+        {"x": 512, "y": 356}, {"x": 558, "y": 332}, {"x": 612, "y": 324}, {"x": 666, "y": 330},
+        {"x": 715, "y": 320}, {"x": 756, "y": 292}, {"x": 798, "y": 266}, {"x": 836, "y": 284},
+        {"x": 850, "y": 328}, {"x": 830, "y": 374}, {"x": 808, "y": 420}, {"x": 788, "y": 468},
+        {"x": 768, "y": 518}, {"x": 746, "y": 568}, {"x": 725, "y": 616}, {"x": 715, "y": 664},
+        {"x": 724, "y": 712}, {"x": 745, "y": 752}, {"x": 732, "y": 794}, {"x": 692, "y": 818},
+        {"x": 642, "y": 826}, {"x": 588, "y": 844}, {"x": 532, "y": 866}, {"x": 476, "y": 872},
+        {"x": 436, "y": 856},
+    ],
+    "2024_brazil": [
+        {"x": 430, "y": 790}, {"x": 330, "y": 835}, {"x": 240, "y": 860}, {"x": 180, "y": 835},
+        {"x": 165, "y": 780}, {"x": 215, "y": 740}, {"x": 280, "y": 715}, {"x": 350, "y": 660},
+        {"x": 440, "y": 580}, {"x": 540, "y": 500}, {"x": 640, "y": 420}, {"x": 725, "y": 350},
+        {"x": 790, "y": 290}, {"x": 835, "y": 270}, {"x": 865, "y": 300}, {"x": 850, "y": 350},
+        {"x": 795, "y": 395}, {"x": 720, "y": 420}, {"x": 650, "y": 455}, {"x": 625, "y": 500},
+        {"x": 655, "y": 545}, {"x": 700, "y": 585}, {"x": 685, "y": 635}, {"x": 620, "y": 655},
+        {"x": 545, "y": 635}, {"x": 485, "y": 605}, {"x": 455, "y": 650}, {"x": 495, "y": 695},
+        {"x": 570, "y": 710}, {"x": 635, "y": 715}, {"x": 610, "y": 755}, {"x": 530, "y": 775},
+    ],
+    "2023_singapore": [
+        {"x": 420, "y": 730}, {"x": 310, "y": 735}, {"x": 225, "y": 715}, {"x": 195, "y": 665},
+        {"x": 210, "y": 605}, {"x": 250, "y": 570}, {"x": 300, "y": 555}, {"x": 335, "y": 500},
+        {"x": 350, "y": 430}, {"x": 420, "y": 390}, {"x": 520, "y": 355}, {"x": 620, "y": 330},
+        {"x": 710, "y": 325}, {"x": 775, "y": 355}, {"x": 795, "y": 410}, {"x": 775, "y": 465},
+        {"x": 825, "y": 495}, {"x": 855, "y": 540}, {"x": 820, "y": 595}, {"x": 755, "y": 620},
+        {"x": 700, "y": 605}, {"x": 670, "y": 645}, {"x": 645, "y": 695}, {"x": 585, "y": 725},
+        {"x": 510, "y": 730},
+    ],
+    "2024_italy": [
+        {"x": 310, "y": 760}, {"x": 460, "y": 760}, {"x": 620, "y": 760}, {"x": 770, "y": 760},
+        {"x": 830, "y": 740}, {"x": 835, "y": 695}, {"x": 805, "y": 645}, {"x": 775, "y": 580},
+        {"x": 750, "y": 515}, {"x": 735, "y": 445}, {"x": 705, "y": 395}, {"x": 640, "y": 355},
+        {"x": 575, "y": 310}, {"x": 520, "y": 270}, {"x": 455, "y": 265}, {"x": 370, "y": 295},
+        {"x": 280, "y": 345}, {"x": 215, "y": 395}, {"x": 185, "y": 445}, {"x": 175, "y": 520},
+        {"x": 165, "y": 605}, {"x": 180, "y": 685}, {"x": 225, "y": 745},
+    ],
+    "2024_canada": [
+        {"x": 260, "y": 610}, {"x": 215, "y": 595}, {"x": 185, "y": 555}, {"x": 205, "y": 510},
+        {"x": 265, "y": 500}, {"x": 330, "y": 505}, {"x": 400, "y": 495}, {"x": 470, "y": 470},
+        {"x": 535, "y": 455}, {"x": 605, "y": 445}, {"x": 685, "y": 425}, {"x": 765, "y": 395},
+        {"x": 840, "y": 365}, {"x": 875, "y": 385}, {"x": 855, "y": 430}, {"x": 785, "y": 475},
+        {"x": 700, "y": 510}, {"x": 610, "y": 540}, {"x": 525, "y": 565}, {"x": 440, "y": 590},
+        {"x": 360, "y": 610}, {"x": 310, "y": 620},
+    ],
+}
 
 FALLBACK_DRIVERS: dict[int, dict[str, str]] = {
     44: {"code": "HAM", "name": "Lewis Hamilton", "color": "#00D2BE"},
@@ -70,178 +107,343 @@ FALLBACK_DRIVERS: dict[int, dict[str, str]] = {
     10: {"code": "GAS", "name": "Pierre Gasly", "color": "#0093CC"},
 }
 
-FALLBACK_LAPS_35_42: dict[int, dict[str, Any]] = {
-    35: {
-        "race_time": "00:54:56",
-        "position": 2,
-        "gap_ahead": "+2.426s",
-        "gap_behind": "+7.352s",
-        "tyre_compound": "INTERMEDIATE",
-        "tyre_age": 8,
-        "last_lap_time": "1:42.271",
-        "weather": {
-            "air_temp_c": 14.5,
-            "track_temp_c": 21.2,
-            "humidity_pct": 75.0,
-            "rainfall": True,
-            "wind_speed_ms": 1.4,
-            "summary": "Rain detected, Track 21.2°C, Air 14.5°C, Humidity 75.0%",
-        },
-        "track_status": "GREEN",
+RACES: list[dict[str, Any]] = [
+    {
+        "id": "2024_british",
+        "year": 2024,
+        "fallback_session_key": 9558,
+        "session_keywords": ("silverstone", "great britain", "british", "united kingdom"),
+        "race_name": "2024 British GP",
+        "circuit_name": "Silverstone",
+        "driver": "Lewis Hamilton",
+        "driver_code": "HAM",
+        "driver_number": 44,
+        "team": "Mercedes",
+        "team_color": "#00D2BE",
+        "pit_loss_seconds": 20.5,
+        "total_laps": 52,
+        "default_lap": 38,
+        "location_ref_laps": [41, 40, 42, 10],
+        "default_lap_duration": 92.0,
+        "highlight_anchors": [
+            {
+                "id": "early-stint",
+                "title": "Early Stint",
+                "subtitle": "Lap 10 · Dry Cruise",
+                "lap": 10,
+                "accentClass": "border-amber-400/40 bg-amber-400/10 text-amber-200 hover:bg-amber-400/20",
+            },
+            {
+                "id": "rain-incoming",
+                "title": "Rain Incoming",
+                "subtitle": "Lap 27 · Wet Track",
+                "lap": 27,
+                "accentClass": "border-sky-400/40 bg-sky-400/10 text-sky-200 hover:bg-sky-400/20",
+            },
+            {
+                "id": "pit-window",
+                "title": "Pit Window",
+                "subtitle": "Lap 38 · Slicks Crossover",
+                "lap": 38,
+                "accentClass": "border-lime-400/45 bg-lime-400/12 text-lime-200 hover:bg-lime-400/20",
+            },
+        ],
+        "proactive_events": [
+            {
+                "lap": 19,
+                "prompt": "[RACE EVENT] Light rain hitting Turn 15, track getting slippery. Warn the driver in under 15 words.",
+            },
+            {
+                "lap": 33,
+                "prompt": "[RACE EVENT] Teammate George Russell has retired from the race with a water system issue. Inform the driver calmly in under 15 words.",
+            },
+            {
+                "lap": 38,
+                "prompt": "[RACE EVENT] Track is drying rapidly, ideal window for Soft slicks. Call the driver to box this lap in under 15 words.",
+            },
+            {
+                "lap": 49,
+                "prompt": "[RACE EVENT] 3 laps remaining, Verstappen on Hards is closing fast at 2.2 seconds behind. Give a short motivational update in under 15 words.",
+            },
+        ],
     },
-    36: {
-        "race_time": "00:56:38",
-        "position": 2,
-        "gap_ahead": "+2.010s",
-        "gap_behind": "+7.628s",
-        "tyre_compound": "INTERMEDIATE",
-        "tyre_age": 9,
-        "last_lap_time": "1:41.924",
-        "weather": {
-            "air_temp_c": 14.6,
-            "track_temp_c": 21.2,
-            "humidity_pct": 75.0,
-            "rainfall": True,
-            "wind_speed_ms": 1.7,
-            "summary": "Rain detected, Track 21.2°C, Air 14.6°C, Humidity 75.0%",
-        },
-        "track_status": "GREEN",
+    {
+        "id": "2024_brazil",
+        "year": 2024,
+        "fallback_session_key": 9636,
+        "session_keywords": ("interlagos", "são paulo", "sao paulo", "brazil"),
+        "race_name": "2024 São Paulo GP",
+        "circuit_name": "Interlagos",
+        "driver": "Max Verstappen",
+        "driver_code": "VER",
+        "driver_number": 1,
+        "team": "Red Bull Racing",
+        "team_color": "#3671C6",
+        "pit_loss_seconds": 21.0,
+        "total_laps": 69,
+        "default_lap": 32,
+        "location_ref_laps": [45, 46, 20, 15],
+        "default_lap_duration": 84.0,
+        "highlight_anchors": [
+            {
+                "id": "wet-charge",
+                "title": "Wet Charge",
+                "subtitle": "Lap 11 · P17 Comeback",
+                "lap": 11,
+                "accentClass": "border-amber-400/40 bg-amber-400/10 text-amber-200 hover:bg-amber-400/20",
+            },
+            {
+                "id": "red-flag-gamble",
+                "title": "Red Flag",
+                "subtitle": "Lap 32 · Free Tyre Change",
+                "lap": 32,
+                "accentClass": "border-sky-400/40 bg-sky-400/10 text-sky-200 hover:bg-sky-400/20",
+            },
+            {
+                "id": "restart-lead",
+                "title": "Lead Pass",
+                "subtitle": "Lap 43 · Turn 1 Over Ocon",
+                "lap": 43,
+                "accentClass": "border-lime-400/45 bg-lime-400/12 text-lime-200 hover:bg-lime-400/20",
+            },
+        ],
+        "proactive_events": [
+            {
+                "lap": 28,
+                "prompt": "[RACE EVENT] Heavy rain hitting Sectors 2 and 3, Virtual Safety Car deployed. Tell Verstappen to stay out on current Intermediates in under 15 words.",
+            },
+            {
+                "lap": 32,
+                "prompt": "[RACE EVENT] Red flag deployed after Colapinto crashed! We get a free tyre change in the pit lane. Inform the driver in under 15 words.",
+            },
+            {
+                "lap": 42,
+                "prompt": "[RACE EVENT] Safety Car in this lap, rolling restart behind Ocon. Prime the driver for Turn 1 attack in under 15 words.",
+            },
+            {
+                "lap": 65,
+                "prompt": "[RACE EVENT] Setting fastest laps in pouring rain with a commanding lead over Ocon. Advise bringing it home safely in under 15 words.",
+            },
+        ],
     },
-    37: {
-        "race_time": "00:58:18",
-        "position": 2,
-        "gap_ahead": "+1.935s",
-        "gap_behind": "+6.749s",
-        "tyre_compound": "INTERMEDIATE",
-        "tyre_age": 10,
-        "last_lap_time": "1:39.711",
-        "weather": {
-            "air_temp_c": 14.6,
-            "track_temp_c": 22.5,
-            "humidity_pct": 78.0,
-            "rainfall": True,
-            "wind_speed_ms": 1.3,
-            "summary": "Rain detected, Track 22.5°C, Air 14.6°C, Humidity 78.0%",
-        },
-        "track_status": "GREEN",
+    {
+        "id": "2023_singapore",
+        "year": 2023,
+        "fallback_session_key": 9165,
+        "session_keywords": ("singapore", "marina bay"),
+        "race_name": "2023 Singapore GP",
+        "circuit_name": "Marina Bay",
+        "driver": "Carlos Sainz",
+        "driver_code": "SAI",
+        "driver_number": 55,
+        "team": "Ferrari",
+        "team_color": "#E80020",
+        "pit_loss_seconds": 28.5,
+        "total_laps": 62,
+        "default_lap": 44,
+        "location_ref_laps": [50, 51, 30, 15],
+        "default_lap_duration": 99.0,
+        "highlight_anchors": [
+            {
+                "id": "sc-hard-switch",
+                "title": "Safety Car",
+                "subtitle": "Lap 20 · Hard Tyre Switch",
+                "lap": 20,
+                "accentClass": "border-amber-400/40 bg-amber-400/10 text-amber-200 hover:bg-amber-400/20",
+            },
+            {
+                "id": "vsc-stay-out",
+                "title": "VSC Split",
+                "subtitle": "Lap 44 · Mercedes Pit",
+                "lap": 44,
+                "accentClass": "border-sky-400/40 bg-sky-400/10 text-sky-200 hover:bg-sky-400/20",
+            },
+            {
+                "id": "drs-defense",
+                "title": "DRS Defense",
+                "subtitle": "Lap 60 · Norris DRS Buffer",
+                "lap": 60,
+                "accentClass": "border-lime-400/45 bg-lime-400/12 text-lime-200 hover:bg-lime-400/20",
+            },
+        ],
+        "proactive_events": [
+            {
+                "lap": 20,
+                "prompt": "[RACE EVENT] Safety Car deployed for Sargeant debris! Call Sainz to box now for Hard tyres in under 15 words.",
+            },
+            {
+                "lap": 44,
+                "prompt": "[RACE EVENT] Virtual Safety Car deployed for Ocon, Russell and Hamilton are pitting for fresh Mediums. Confirm we stay out in under 15 words.",
+            },
+            {
+                "lap": 59,
+                "prompt": "[RACE EVENT] Mercedes cars closing rapidly on Mediums. Suggest keeping Norris within 1 second to give him DRS defense in under 15 words.",
+            },
+            {
+                "lap": 62,
+                "prompt": "[RACE EVENT] Final lap! Russell has crashed into the barrier at Turn 10 behind Norris. Guide Sainz calmly to the win in under 15 words.",
+            },
+        ],
     },
-    38: {
-        "race_time": "00:59:55",
-        "position": 2,
-        "gap_ahead": "+2.200s",
-        "gap_behind": "+5.541s",
-        "tyre_compound": "INTERMEDIATE",
-        "tyre_age": 11,
-        "last_lap_time": "1:37.220",
-        "weather": {
-            "air_temp_c": 14.6,
-            "track_temp_c": 24.2,
-            "humidity_pct": 76.0,
-            "rainfall": True,
-            "wind_speed_ms": 1.9,
-            "summary": "Rain detected, Track 24.2°C, Air 14.6°C, Humidity 76.0%",
-        },
-        "track_status": "GREEN",
+    {
+        "id": "2024_italy",
+        "year": 2024,
+        "fallback_session_key": 9590,
+        "session_keywords": ("monza",),
+        "race_name": "2024 Italian GP",
+        "circuit_name": "Monza",
+        "driver": "Charles Leclerc",
+        "driver_code": "LEC",
+        "driver_number": 16,
+        "team": "Ferrari",
+        "team_color": "#E80020",
+        "pit_loss_seconds": 24.0,
+        "total_laps": 53,
+        "default_lap": 38,
+        "location_ref_laps": [40, 42, 25, 10],
+        "default_lap_duration": 83.0,
+        "highlight_anchors": [
+            {
+                "id": "early-hards",
+                "title": "Early Stop",
+                "subtitle": "Lap 15 · Hards Commit",
+                "lap": 15,
+                "accentClass": "border-amber-400/40 bg-amber-400/10 text-amber-200 hover:bg-amber-400/20",
+            },
+            {
+                "id": "rival-two-stop",
+                "title": "McLaren 2-Stop",
+                "subtitle": "Lap 38 · Inherit P1",
+                "lap": 38,
+                "accentClass": "border-sky-400/40 bg-sky-400/10 text-sky-200 hover:bg-sky-400/20",
+            },
+            {
+                "id": "monza-hold",
+                "title": "Final Hold",
+                "subtitle": "Lap 50 · One-Stop Defense",
+                "lap": 50,
+                "accentClass": "border-lime-400/45 bg-lime-400/12 text-lime-200 hover:bg-lime-400/20",
+            },
+        ],
+        "proactive_events": [
+            {
+                "lap": 15,
+                "prompt": "[RACE EVENT] Norris pitted early to undercut, we are boxing this lap onto Hards to cover. Confirm box box in under 15 words.",
+            },
+            {
+                "lap": 34,
+                "prompt": "[RACE EVENT] Norris just pitted for a second stop! Confirm we are switching to Plan B one-stop to the flag in under 15 words.",
+            },
+            {
+                "lap": 38,
+                "prompt": "[RACE EVENT] Piastri has pitted for his two-stop strategy, leaving us P1! Remind Leclerc to protect front-left graining in under 15 words.",
+            },
+            {
+                "lap": 50,
+                "prompt": "[RACE EVENT] 3 laps remaining, Piastri on fresher Hards is closing fast. Give a calm pace target to hold P1 in under 15 words.",
+            },
+        ],
     },
-    39: {
-        "race_time": "01:01:52",
-        "position": 3,
-        "gap_ahead": "+0.273s",
-        "gap_behind": "+6.124s",
-        "tyre_compound": "SOFT",
-        "tyre_age": 2,
-        "last_lap_time": "1:57.389",
-        "weather": {
-            "air_temp_c": 14.8,
-            "track_temp_c": 24.6,
-            "humidity_pct": 75.0,
-            "rainfall": False,
-            "wind_speed_ms": 1.2,
-            "summary": "Dry conditions, Track 24.6°C, Air 14.8°C, Humidity 75.0%",
-        },
-        "track_status": "GREEN",
+    {
+        "id": "2024_canada",
+        "year": 2024,
+        "fallback_session_key": 9531,
+        "session_keywords": ("montreal", "montréal", "canada", "canadian"),
+        "race_name": "2024 Canadian GP",
+        "circuit_name": "Montreal",
+        "driver": "Lando Norris",
+        "driver_code": "NOR",
+        "driver_number": 4,
+        "team": "McLaren",
+        "team_color": "#FF8000",
+        "pit_loss_seconds": 18.5,
+        "total_laps": 70,
+        "default_lap": 25,
+        "location_ref_laps": [60, 61, 35, 15],
+        "default_lap_duration": 78.0,
+        "highlight_anchors": [
+            {
+                "id": "wet-lead",
+                "title": "Wet Lead",
+                "subtitle": "Lap 21 · Pass on VER",
+                "lap": 21,
+                "accentClass": "border-amber-400/40 bg-amber-400/10 text-amber-200 hover:bg-amber-400/20",
+            },
+            {
+                "id": "sc-window",
+                "title": "SC Window",
+                "subtitle": "Lap 25 · Safety Car Call",
+                "lap": 25,
+                "accentClass": "border-sky-400/40 bg-sky-400/10 text-sky-200 hover:bg-sky-400/20",
+            },
+            {
+                "id": "slick-crossover",
+                "title": "Slick Switch",
+                "subtitle": "Lap 47 · Mediums Overcut",
+                "lap": 47,
+                "accentClass": "border-lime-400/45 bg-lime-400/12 text-lime-200 hover:bg-lime-400/20",
+            },
+        ],
+        "proactive_events": [
+            {
+                "lap": 21,
+                "prompt": "[RACE EVENT] Intermediates are flying on the drying line and you just passed Verstappen for P1! Push now in under 15 words.",
+            },
+            {
+                "lap": 25,
+                "prompt": "[RACE EVENT] Safety Car deployed for Sargeant crash! Pit entry is right ahead—warn Norris of tight Safety Car window in under 15 words.",
+            },
+            {
+                "lap": 47,
+                "prompt": "[RACE EVENT] Track is dry enough for slicks, box this lap for Mediums to attempt the overcut on Verstappen in under 15 words.",
+            },
+            {
+                "lap": 54,
+                "prompt": "[RACE EVENT] Second Safety Car deployed for Sainz and Albon incident. Tell Norris to manage tyre temps for restart in under 15 words.",
+            },
+        ],
     },
-    40: {
-        "race_time": "01:03:23",
-        "position": 1,
-        "gap_ahead": "LEADER",
-        "gap_behind": "+2.719s",
-        "tyre_compound": "SOFT",
-        "tyre_age": 3,
-        "last_lap_time": "1:30.318",
-        "weather": {
-            "air_temp_c": 15.1,
-            "track_temp_c": 24.4,
-            "humidity_pct": 74.0,
-            "rainfall": False,
-            "wind_speed_ms": 0.8,
-            "summary": "Dry conditions, Track 24.4°C, Air 15.1°C, Humidity 74.0%",
-        },
-        "track_status": "GREEN",
-    },
-    41: {
-        "race_time": "01:04:53",
-        "position": 1,
-        "gap_ahead": "LEADER",
-        "gap_behind": "+2.341s",
-        "tyre_compound": "SOFT",
-        "tyre_age": 4,
-        "last_lap_time": "1:30.118",
-        "weather": {
-            "air_temp_c": 15.3,
-            "track_temp_c": 24.2,
-            "humidity_pct": 76.0,
-            "rainfall": False,
-            "wind_speed_ms": 1.1,
-            "summary": "Dry conditions, Track 24.2°C, Air 15.3°C, Humidity 76.0%",
-        },
-        "track_status": "GREEN - NORMAL GRIP CONDITIONS",
-    },
-    42: {
-        "race_time": "01:06:22",
-        "position": 1,
-        "gap_ahead": "LEADER",
-        "gap_behind": "+2.751s",
-        "tyre_compound": "SOFT",
-        "tyre_age": 5,
-        "last_lap_time": "1:29.617",
-        "weather": {
-            "air_temp_c": 15.3,
-            "track_temp_c": 24.7,
-            "humidity_pct": 75.0,
-            "rainfall": False,
-            "wind_speed_ms": 0.8,
-            "summary": "Dry conditions, Track 24.7°C, Air 15.3°C, Humidity 75.0%",
-        },
-        "track_status": "GREEN",
-    },
-}
+]
 
 
 def fetch_json(
     endpoint: str,
     params: dict[str, Any] | None = None,
     timeout: int = REQUEST_TIMEOUT,
+    retries: int = 3,
 ) -> list[dict[str, Any]]:
-    """Fetch JSON array from OpenF1 API with timeout and clean error handling."""
+    """Fetch JSON array from OpenF1 API with retry/backoff and clean error handling."""
     query = f"?{urllib.parse.urlencode(params)}" if params else ""
     url = f"{BASE_URL}/{endpoint}{query}"
     req = urllib.request.Request(
         url,
         headers={
             "Accept": "application/json",
-            "User-Agent": "F1-Race-Engineer-Agent/2.0",
+            "User-Agent": "F1-Race-Engineer-Agent/3.0",
         },
     )
     ctx = ssl.create_default_context()
-    try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-            raw = resp.read().decode("utf-8")
-            data = json.loads(raw)
-            return data if isinstance(data, list) else []
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
-        print(f"[WARN] OpenF1 fetch failed for {url}: {exc}", file=sys.stderr)
-        return []
+    for attempt in range(retries):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                raw = resp.read().decode("utf-8")
+                data = json.loads(raw)
+                return data if isinstance(data, list) else []
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 500, 502, 503, 504) and attempt < retries - 1:
+                wait_s = 1.2 * (attempt + 1)
+                print(f"[WARN] HTTP {exc.code} for {url}, retrying in {wait_s:.1f}s...", file=sys.stderr)
+                time.sleep(wait_s)
+                continue
+            print(f"[WARN] OpenF1 HTTP error for {url}: {exc}", file=sys.stderr)
+            return []
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+            if attempt < retries - 1:
+                time.sleep(0.8 * (attempt + 1))
+                continue
+            print(f"[WARN] OpenF1 fetch failed for {url}: {exc}", file=sys.stderr)
+            return []
+    return []
 
 
 def parse_iso_dt(value: str | None) -> datetime | None:
@@ -321,19 +523,24 @@ def format_gap(value: Any, is_leader: bool = False) -> str:
     return str(value)
 
 
-def resolve_silverstone_2024_session() -> int:
-    sessions = fetch_json("sessions", {"year": 2024, "session_name": "Race"})
-    for s in sessions:
+def resolve_session_key(race_cfg: dict[str, Any], sessions_cache: dict[int, list[dict[str, Any]]]) -> int:
+    year = int(race_cfg["year"])
+    if year not in sessions_cache:
+        sessions_cache[year] = fetch_json("sessions", {"year": year, "session_name": "Race"})
+        time.sleep(0.3)
+    keywords = tuple(k.lower() for k in race_cfg["session_keywords"])
+    for s in sessions_cache[year]:
         haystack = " ".join(
             str(s.get(k, "")) for k in ("location", "circuit_short_name", "country_name", "meeting_name")
         ).lower()
-        if "silverstone" in haystack or "great britain" in haystack or "british" in haystack:
+        if any(kw in haystack for kw in keywords):
             sk = s.get("session_key")
             if isinstance(sk, int):
-                print(f"[INFO] Resolved 2024 Silverstone Race session_key={sk}")
+                print(f"[INFO] Resolved {race_cfg['race_name']} session_key={sk}")
                 return sk
-    print("[WARN] Could not dynamically resolve session_key, using 9558", file=sys.stderr)
-    return 9558
+    fallback_sk = int(race_cfg["fallback_session_key"])
+    print(f"[WARN] Could not dynamically resolve session_key for {race_cfg['id']}, using {fallback_sk}", file=sys.stderr)
+    return fallback_sk
 
 
 def index_by_date(items: list[dict[str, Any]]) -> list[tuple[datetime, dict[str, Any]]]:
@@ -354,7 +561,6 @@ def find_latest_before(
         return None
     if target_dt is None:
         return records[0][1]
-    # Binary search for speed across 22k+ interval entries
     lo, hi = 0, len(records) - 1
     best_idx = -1
     while lo <= hi:
@@ -381,7 +587,11 @@ def summarize_weather(w: dict[str, Any] | None) -> dict[str, Any]:
     track = w.get("track_temperature")
     humidity = w.get("humidity")
     rainfall_raw = w.get("rainfall", 0)
-    rainfall = bool(rainfall_raw) and float(rainfall_raw) > 0 if isinstance(rainfall_raw, (int, float)) else bool(rainfall_raw)
+    rainfall = (
+        bool(rainfall_raw) and float(rainfall_raw) > 0
+        if isinstance(rainfall_raw, (int, float))
+        else bool(rainfall_raw)
+    )
     wind = w.get("wind_speed")
 
     parts = ["Rain detected" if rainfall else "Dry conditions"]
@@ -409,6 +619,7 @@ def determine_track_status(
     rc_by_lap: dict[int, list[dict[str, Any]]],
     rc_indexed: list[tuple[datetime, dict[str, Any]]],
     active_status: str,
+    driver_number: int,
 ) -> tuple[str, str]:
     events: list[dict[str, Any]] = list(rc_by_lap.get(lap_number, []))
     if lap_start_dt and lap_end_dt:
@@ -429,19 +640,26 @@ def determine_track_status(
         if flag == "BLUE" or "BLUE FLAG" in upper_msg or ("TIME" in upper_msg and "DELETED" in upper_msg):
             continue
 
-        if "SAFETYCAR" in cat or "SAFETY CAR" in upper_msg:
+        if "SAFETYCAR" in cat or "SAFETY CAR" in upper_msg or "VIRTUAL SAFETY CAR" in upper_msg:
             if "VIRTUAL" in upper_msg or "VSC" in upper_msg:
                 current_flag = "VSC" if "ENDING" not in upper_msg else "GREEN"
             elif "ENDING" in upper_msg or "IN THIS LAP" in upper_msg:
                 current_flag = "SC ENDING"
-            else:
+            elif "DEPLOYED" in upper_msg or "SAFETYCAR" in cat:
                 current_flag = "SC"
-        elif flag in {"GREEN", "CLEAR"}:
-            current_flag = "GREEN"
-        elif flag in {"YELLOW", "DOUBLE YELLOW"} and scope in {"TRACK", "SECTOR", ""}:
-            current_flag = flag
-        elif flag == "RED":
+        elif flag == "RED" or "RED FLAG" in upper_msg:
             current_flag = "RED"
+        elif flag == "GREEN":
+            current_flag = "GREEN"
+        elif flag == "CLEAR":
+            # Only a Track-wide clear resets SC / VSC / RED; a Sector clear only clears local yellow flags
+            if scope == "TRACK" or "TRACK CLEAR" in upper_msg:
+                current_flag = "GREEN"
+            elif current_flag in {"YELLOW", "DOUBLE YELLOW"}:
+                current_flag = "GREEN"
+        elif flag in {"YELLOW", "DOUBLE YELLOW"} and scope in {"TRACK", "SECTOR", ""}:
+            if current_flag == "GREEN":
+                current_flag = flag
 
         if msg and msg not in notes and (
             "DRS" in upper_msg
@@ -449,8 +667,9 @@ def determine_track_status(
             or "RAIN" in upper_msg
             or "SLIPPERY" in upper_msg
             or "SAFETY CAR" in upper_msg
+            or "RED FLAG" in upper_msg
             or "TRACK" in scope
-            or "CAR 44" in upper_msg
+            or f"CAR {driver_number}" in upper_msg
         ):
             notes.append(msg)
 
@@ -480,14 +699,18 @@ def get_driver_tyre_at_lap(
     return fallback_compound, max(1, lap_number)
 
 
-def normalize_track_points(raw_points: list[dict[str, Any]], target_count: int = 160) -> list[dict[str, float]]:
+def normalize_track_points(
+    raw_points: list[dict[str, Any]],
+    fallback_points: list[dict[str, float]],
+    target_count: int = 160,
+) -> list[dict[str, float]]:
     valid = [
         {"x": float(p["x"]), "y": float(p["y"])}
         for p in raw_points
         if isinstance(p.get("x"), (int, float)) and isinstance(p.get("y"), (int, float))
     ]
     if len(valid) < 20:
-        return SILVERSTONE_FALLBACK_POINTS
+        return fallback_points
 
     xs = [p["x"] for p in valid]
     ys = [p["y"] for p in valid]
@@ -495,7 +718,7 @@ def normalize_track_points(raw_points: list[dict[str, Any]], target_count: int =
     min_y, max_y = min(ys), max(ys)
     span = max(max_x - min_x, max_y - min_y, 1.0)
 
-    # Normalize into a 1000x1000 viewBox with 80px padding and flip Y for SVG top-down view
+    # Normalize into 1000x1000 viewBox with 80px padding and flip Y for SVG top-down view
     pad = 80.0
     scale = (1000.0 - 2 * pad) / span
     x_offset = (1000.0 - (max_x - min_x) * scale) / 2.0
@@ -515,85 +738,132 @@ def normalize_track_points(raw_points: list[dict[str, Any]], target_count: int =
     return [normalized[int(i * step)] for i in range(target_count)]
 
 
-def build_track_location(session_key: int, ham_laps: dict[int, dict[str, Any]]) -> dict[str, Any]:
-    """Fetch a clean flying lap's (x, y) coordinates from OpenF1 /v1/location."""
-    ref_lap = ham_laps.get(41) or ham_laps.get(40) or ham_laps.get(38)
-    raw_points: list[dict[str, Any]] = []
-    source = "fallback_silverstone_svg"
+def build_track_coordinates(
+    race_cfg: dict[str, Any],
+    session_key: int,
+    driver_laps: dict[int, dict[str, Any]],
+) -> tuple[list[dict[str, float]], str]:
+    """Fetch a clean flying lap's (x, y) coordinates from OpenF1 /v1/location with fallback."""
+    race_id = race_cfg["id"]
+    driver_number = int(race_cfg["driver_number"])
+    fallback_points = CIRCUIT_FALLBACK_POINTS[race_id]
+    candidate_laps = list(race_cfg["location_ref_laps"])
+    for ln in sorted(driver_laps.keys()):
+        if ln >= 5 and ln not in candidate_laps:
+            candidate_laps.append(ln)
+            if len(candidate_laps) >= 8:
+                break
 
-    if ref_lap and ref_lap.get("date_start") and ref_lap.get("lap_duration"):
+    for ref_lap_num in candidate_laps:
+        ref_lap = driver_laps.get(ref_lap_num)
+        if not ref_lap or not ref_lap.get("date_start") or not ref_lap.get("lap_duration"):
+            continue
         start_dt = parse_iso_dt(ref_lap["date_start"])
         dur = float(ref_lap["lap_duration"])
-        if start_dt and dur > 0:
-            end_dt = start_dt + timedelta(seconds=dur)
-            start_iso = start_dt.strftime("%Y-%m-%dT%H:%M:%S")
-            end_iso = end_dt.strftime("%Y-%m-%dT%H:%M:%S")
-            url = (
-                f"{BASE_URL}/location?session_key={session_key}&driver_number={DRIVER_NUMBER}"
-                f"&date%3E={urllib.parse.quote(start_iso)}&date%3C={urllib.parse.quote(end_iso)}"
-            )
-            req = urllib.request.Request(
-                url,
-                headers={"Accept": "application/json", "User-Agent": "F1-Race-Engineer-Agent/2.0"},
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=LOCATION_TIMEOUT, context=ssl.create_default_context()) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    if isinstance(data, list) and len(data) >= 30:
-                        raw_points = data
-                        source = "openf1_location_lap41"
-                        print(f"[INFO] Fetched {len(raw_points)} /v1/location points from OpenF1")
-            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
-                print(f"[WARN] /v1/location timed out or failed ({exc}); using Silverstone fallback", file=sys.stderr)
+        if not start_dt or dur <= 40 or dur > 180:
+            continue
 
-    points = normalize_track_points(raw_points) if raw_points else SILVERSTONE_FALLBACK_POINTS
-    return {
-        "circuit": "Silverstone GP",
-        "source": source,
-        "viewBox": "0 0 1000 1000",
-        "points": points,
-    }
+        end_dt = start_dt + timedelta(seconds=dur)
+        start_iso = start_dt.strftime("%Y-%m-%dT%H:%M:%S")
+        end_iso = end_dt.strftime("%Y-%m-%dT%H:%M:%S")
+        url = (
+            f"{BASE_URL}/location?session_key={session_key}&driver_number={driver_number}"
+            f"&date%3E={urllib.parse.quote(start_iso)}&date%3C={urllib.parse.quote(end_iso)}"
+        )
+        req = urllib.request.Request(
+            url,
+            headers={"Accept": "application/json", "User-Agent": "F1-Race-Engineer-Agent/3.0"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=LOCATION_TIMEOUT, context=ssl.create_default_context()) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                if isinstance(data, list) and len(data) >= 30:
+                    points = normalize_track_points(data, fallback_points)
+                    source = f"openf1_location_lap{ref_lap_num}"
+                    print(f"[INFO] {race_id}: fetched {len(data)} /v1/location points ({source})")
+                    return points, source
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+            print(f"[WARN] {race_id}: /v1/location lap {ref_lap_num} failed ({exc})", file=sys.stderr)
+            time.sleep(0.4)
+
+    print(f"[WARN] {race_id}: using standard closed-loop SVG fallback coordinates", file=sys.stderr)
+    return fallback_points, f"fallback_{race_id}_svg"
 
 
-def build_race_data() -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    session_key = resolve_silverstone_2024_session()
+def build_race_payload(
+    race_cfg: dict[str, Any],
+    sessions_cache: dict[int, list[dict[str, Any]]],
+) -> dict[str, Any]:
+    race_id = race_cfg["id"]
+    driver_number = int(race_cfg["driver_number"])
+    driver_code = str(race_cfg["driver_code"])
+    driver_name = str(race_cfg["driver"])
+    race_name = str(race_cfg["race_name"])
+    circuit_name = str(race_cfg["circuit_name"])
+    team = str(race_cfg["team"])
+    team_color = str(race_cfg["team_color"])
+    pit_loss_seconds = float(race_cfg["pit_loss_seconds"])
+    total_laps = int(race_cfg["total_laps"])
+    default_lap_dur = float(race_cfg["default_lap_duration"])
+
+    session_key = resolve_session_key(race_cfg, sessions_cache)
 
     drivers_raw = fetch_json("drivers", {"session_key": session_key})
+    time.sleep(0.25)
     laps_all_raw = fetch_json("laps", {"session_key": session_key})
-    laps_ham_raw = [l for l in laps_all_raw if l.get("driver_number") == DRIVER_NUMBER]
-    if not laps_ham_raw:
-        laps_ham_raw = fetch_json("laps", {"session_key": session_key, "driver_number": DRIVER_NUMBER})
+    time.sleep(0.25)
+    laps_focus_raw = [l for l in laps_all_raw if l.get("driver_number") == driver_number]
+    if not laps_focus_raw:
+        laps_focus_raw = fetch_json("laps", {"session_key": session_key, "driver_number": driver_number})
+        time.sleep(0.25)
+
     stints_all_raw = fetch_json("stints", {"session_key": session_key})
+    time.sleep(0.25)
+    if not stints_all_raw:
+        stints_all_raw = fetch_json("stints", {"session_key": session_key, "driver_number": driver_number})
+        time.sleep(0.25)
+
     weather_raw = fetch_json("weather", {"session_key": session_key})
+    time.sleep(0.25)
     rc_raw = fetch_json("race_control", {"session_key": session_key})
+    time.sleep(0.25)
     pos_all_raw = fetch_json("position", {"session_key": session_key})
+    time.sleep(0.25)
     intervals_all_raw = fetch_json("intervals", {"session_key": session_key})
 
-    if not stints_all_raw:
-        stints_all_raw = fetch_json("stints", {"session_key": session_key, "driver_number": DRIVER_NUMBER})
-
     print(
-        f"[INFO] Fetched -> drivers={len(drivers_raw)}, ham_laps={len(laps_ham_raw)}, "
+        f"[INFO] {race_id} (sk={session_key}) -> drivers={len(drivers_raw)}, focus_laps={len(laps_focus_raw)}, "
         f"stints={len(stints_all_raw)}, weather={len(weather_raw)}, race_control={len(rc_raw)}, "
         f"positions={len(pos_all_raw)}, intervals={len(intervals_all_raw)}"
     )
 
-    driver_meta: dict[int, dict[str, str]] = dict(FALLBACK_DRIVERS)
-    for d in drivers_raw:
-        dn = d.get("driver_number")
-        if isinstance(dn, int):
-            raw_color = str(d.get("team_colour") or "").strip().lstrip("#")
-            color = f"#{raw_color}" if len(raw_color) in (3, 6) else driver_meta.get(dn, {}).get("color", "#94A3B8")
-            driver_meta[dn] = {
-                "code": str(d.get("name_acronym") or driver_meta.get(dn, {}).get("code", f"#{dn}")).upper(),
-                "name": str(d.get("full_name") or driver_meta.get(dn, {}).get("name", f"Driver #{dn}")),
-                "color": color,
-            }
+    driver_meta: dict[int, dict[str, str]] = {}
+    if drivers_raw:
+        for d in drivers_raw:
+            dn = d.get("driver_number")
+            if isinstance(dn, int):
+                fb = FALLBACK_DRIVERS.get(dn, {})
+                raw_color = str(d.get("team_colour") or "").strip().lstrip("#")
+                color = f"#{raw_color}" if len(raw_color) in (3, 6) else fb.get("color", "#94A3B8")
+                driver_meta[dn] = {
+                    "code": str(d.get("name_acronym") or fb.get("code", f"#{dn}")).upper(),
+                    "name": str(d.get("full_name") or fb.get("name", f"Driver #{dn}")),
+                    "color": color,
+                }
+    else:
+        driver_meta = dict(FALLBACK_DRIVERS)
+
+    if driver_number not in driver_meta:
+        driver_meta[driver_number] = {
+            "code": driver_code,
+            "name": driver_name,
+            "color": team_color,
+        }
 
     laps_by_num: dict[int, dict[str, Any]] = {}
-    for l in laps_ham_raw:
+    for l in laps_focus_raw:
         ln = l.get("lap_number")
-        if isinstance(ln, int):
+        if isinstance(ln, int) and 1 <= ln <= total_laps:
             laps_by_num[ln] = l
 
     driver_lap_times: dict[tuple[int, int], str] = {}
@@ -645,8 +915,7 @@ def build_race_data() -> tuple[list[dict[str, Any]], dict[str, Any]]:
     for dn in intervals_by_driver:
         intervals_by_driver[dn].sort(key=lambda x: x[0])
 
-    max_lap = max([TOTAL_LAPS] + list(laps_by_num.keys())) if laps_by_num else TOTAL_LAPS
-    lap_numbers = list(range(1, max_lap + 1))
+    lap_numbers = list(range(1, total_laps + 1))
 
     lap_start_dts: dict[int, datetime | None] = {}
     lap_end_dts: dict[int, datetime | None] = {}
@@ -654,7 +923,11 @@ def build_race_data() -> tuple[list[dict[str, Any]], dict[str, Any]]:
         lap = laps_by_num.get(ln, {})
         start_dt = parse_iso_dt(lap.get("date_start"))
         dur = lap.get("lap_duration")
-        end_dt = start_dt + timedelta(seconds=float(dur)) if start_dt and isinstance(dur, (int, float)) and dur > 0 else None
+        end_dt = (
+            start_dt + timedelta(seconds=float(dur))
+            if start_dt and isinstance(dur, (int, float)) and dur > 0
+            else None
+        )
         lap_start_dts[ln] = start_dt
         lap_end_dts[ln] = end_dt
 
@@ -671,13 +944,16 @@ def build_race_data() -> tuple[list[dict[str, Any]], dict[str, Any]]:
     prev_lap_time: str | None = None
     cumulative_elapsed = 0.0
 
-    records: list[dict[str, Any]] = []
+    pit_exit_low = round(pit_loss_seconds - 2.5, 1)
+    pit_exit_high = round(pit_loss_seconds + 2.5, 1)
+
+    laps_out: list[dict[str, Any]] = []
 
     for ln in lap_numbers:
         lap = laps_by_num.get(ln, {})
         target_dt = lap_end_dts.get(ln) or lap_start_dts.get(ln)
         lap_dur = lap.get("lap_duration")
-        lap_dur_s = float(lap_dur) if isinstance(lap_dur, (int, float)) and lap_dur > 0 else 94.0
+        lap_dur_s = float(lap_dur) if isinstance(lap_dur, (int, float)) and lap_dur > 0 else default_lap_dur
 
         if race_start_dt and target_dt:
             elapsed_s = max(0.0, (target_dt - race_start_dt).total_seconds())
@@ -688,7 +964,6 @@ def build_race_data() -> tuple[list[dict[str, Any]], dict[str, Any]]:
 
         race_time = format_race_time(elapsed_s)
 
-        # Build full 20-driver snapshot at target_dt
         field_rows: list[dict[str, Any]] = []
         all_driver_nums = sorted(set(driver_meta.keys()) | set(pos_by_driver.keys()))
         for dn in all_driver_nums:
@@ -700,37 +975,34 @@ def build_race_data() -> tuple[list[dict[str, Any]], dict[str, Any]]:
             compound, t_age = get_driver_tyre_at_lap(
                 stints_by_driver.get(dn, []),
                 ln,
-                fallback_compound="MEDIUM" if ln <= 27 else ("INTERMEDIATE" if ln <= 38 else "SOFT"),
+                fallback_compound="MEDIUM",
             )
             meta = driver_meta.get(dn, {"code": f"D{dn}", "name": f"Driver {dn}", "color": "#94A3B8"})
             field_rows.append(
                 {
                     "driver_number": dn,
                     "driver_code": meta["code"],
-                    "team_color": "#00D2BE" if dn == DRIVER_NUMBER else meta["color"],
+                    "team_color": team_color if dn == driver_number else meta["color"],
                     "position": pos_val,
                     "gap_to_leader_s": parse_gap_seconds(gap_leader_raw, lap_dur_s),
                     "interval_s": parse_gap_seconds(interval_raw, lap_dur_s),
                     "interval_raw": interval_raw,
                     "tyre_compound": compound,
                     "tyre_age": t_age,
-                    "is_hamilton": dn == DRIVER_NUMBER,
+                    "is_focus_driver": dn == driver_number,
                 }
             )
 
-        # Sort cars by position (fallback ordering if positions missing)
         with_pos = [r for r in field_rows if isinstance(r["position"], int)]
         without_pos = [r for r in field_rows if not isinstance(r["position"], int)]
         with_pos.sort(key=lambda r: r["position"])
         ordered_field = with_pos + without_pos
 
-        # Assign synthetic positions & gaps if OpenF1 failed completely
         if not with_pos:
-            fb_pos = FALLBACK_LAPS_35_42.get(ln, {}).get("position", 2 if ln < 40 else 1)
+            others = [r for r in ordered_field if not r["is_focus_driver"]]
+            focus_row = next(r for r in ordered_field if r["is_focus_driver"])
+            others.insert(0, focus_row)
             ordered_field_sorted: list[dict[str, Any]] = []
-            others = [r for r in ordered_field if not r["is_hamilton"]]
-            ham_row = next(r for r in ordered_field if r["is_hamilton"])
-            others.insert(max(0, fb_pos - 1), ham_row)
             for idx, r in enumerate(others[:20], start=1):
                 r["position"] = idx
                 r["gap_to_leader_s"] = round((idx - 1) * 2.4, 3)
@@ -738,7 +1010,6 @@ def build_race_data() -> tuple[list[dict[str, Any]], dict[str, Any]]:
                 ordered_field_sorted.append(r)
             ordered_field = ordered_field_sorted
         else:
-            # Ensure continuous gap_to_leader_s down the grid when null
             running_gap = 0.0
             for idx, r in enumerate(ordered_field):
                 if r["position"] is None:
@@ -755,50 +1026,50 @@ def build_race_data() -> tuple[list[dict[str, Any]], dict[str, Any]]:
                         running_gap += 2.2
                     r["gap_to_leader_s"] = round(running_gap, 3)
 
-        ham_entry = next((r for r in ordered_field if r["is_hamilton"]), ordered_field[0])
-        position = ham_entry["position"]
-        ham_idx = ordered_field.index(ham_entry)
-        ham_gap_leader = float(ham_entry["gap_to_leader_s"] or 0.0)
+        focus_entry = next((r for r in ordered_field if r["is_focus_driver"]), ordered_field[0])
+        position = focus_entry["position"]
+        focus_idx = ordered_field.index(focus_entry)
+        focus_gap_leader = float(focus_entry["gap_to_leader_s"] or 0.0)
 
-        # Compute gap_to_ham_s for all 20 cars (negative = ahead of HAM, positive = behind HAM)
         track_cars: list[dict[str, Any]] = []
         for r in ordered_field[:20]:
             car_gap_leader = float(r["gap_to_leader_s"] or 0.0)
-            gap_to_ham = round(car_gap_leader - ham_gap_leader, 3)
+            gap_to_driver = round(car_gap_leader - focus_gap_leader, 3)
             track_cars.append(
                 {
                     "driver_code": r["driver_code"],
                     "driver_number": r["driver_number"],
                     "position": r["position"],
                     "gap_to_leader_s": round(car_gap_leader, 3),
-                    "gap_to_ham_s": gap_to_ham,
+                    "gap_to_driver_s": gap_to_driver,
                     "tyre_compound": r["tyre_compound"],
                     "tyre_age": r["tyre_age"],
                     "team_color": r["team_color"],
-                    "is_hamilton": r["is_hamilton"],
+                    "is_focus_driver": r["is_focus_driver"],
                     "last_lap_time": driver_lap_times.get((r["driver_number"], ln)),
                 }
             )
 
         is_leader = position == 1
-        gap_ahead = format_gap(ham_entry.get("interval_raw"), is_leader=is_leader)
-        if gap_ahead == "N/A" and ham_idx > 0:
-            delta_ahead = round(ham_gap_leader - float(ordered_field[ham_idx - 1]["gap_to_leader_s"] or 0.0), 3)
+        gap_ahead = format_gap(focus_entry.get("interval_raw"), is_leader=is_leader)
+        if gap_ahead == "N/A" and focus_idx > 0:
+            delta_ahead = round(
+                focus_gap_leader - float(ordered_field[focus_idx - 1]["gap_to_leader_s"] or 0.0), 3
+            )
             gap_ahead = format_gap(max(0.1, delta_ahead), is_leader=False)
 
         gap_behind = "N/A"
-        if ham_idx + 1 < len(ordered_field):
-            car_behind = ordered_field[ham_idx + 1]
+        if focus_idx + 1 < len(ordered_field):
+            car_behind = ordered_field[focus_idx + 1]
             if car_behind.get("interval_raw") is not None:
                 gap_behind = format_gap(car_behind.get("interval_raw"), is_leader=False)
             else:
-                delta_behind = round(float(car_behind["gap_to_leader_s"] or 0.0) - ham_gap_leader, 3)
+                delta_behind = round(float(car_behind["gap_to_leader_s"] or 0.0) - focus_gap_leader, 3)
                 gap_behind = format_gap(max(0.1, delta_behind), is_leader=False)
 
-        # Strategy field 2: rivals_ahead_behind (top 2 ahead + top 2 behind)
         rivals_ahead = []
-        for r in reversed(track_cars[max(0, ham_idx - 2) : ham_idx]):
-            g = abs(r["gap_to_ham_s"])
+        for r in reversed(track_cars[max(0, focus_idx - 2) : focus_idx]):
+            g = abs(r["gap_to_driver_s"])
             rivals_ahead.append(
                 {
                     "driver_code": r["driver_code"],
@@ -811,8 +1082,8 @@ def build_race_data() -> tuple[list[dict[str, Any]], dict[str, Any]]:
                 }
             )
         rivals_behind = []
-        for r in track_cars[ham_idx + 1 : ham_idx + 3]:
-            g = abs(r["gap_to_ham_s"])
+        for r in track_cars[focus_idx + 1 : focus_idx + 3]:
+            g = abs(r["gap_to_driver_s"])
             rivals_behind.append(
                 {
                     "driver_code": r["driver_code"],
@@ -825,79 +1096,67 @@ def build_race_data() -> tuple[list[dict[str, Any]], dict[str, Any]]:
                 }
             )
 
-        # Strategy field 3: cars_around_pit_exit (cars 18-23s behind Hamilton, i.e., pit exit window)
         cars_around_pit_exit = []
         for r in track_cars:
-            if r["is_hamilton"]:
+            if r["is_focus_driver"]:
                 continue
-            gap_behind_ham = r["gap_to_ham_s"]
-            if 18.0 <= gap_behind_ham <= 23.0:
-                delta_exit = round(gap_behind_ham - PIT_LOSS_SECONDS, 3)
+            gap_behind_driver = r["gap_to_driver_s"]
+            if pit_exit_low <= gap_behind_driver <= pit_exit_high:
+                delta_exit = round(gap_behind_driver - pit_loss_seconds, 3)
                 cars_around_pit_exit.append(
                     {
                         "driver_code": r["driver_code"],
                         "driver_number": r["driver_number"],
                         "position": r["position"],
-                        "gap_behind_ham_s": gap_behind_ham,
+                        "gap_behind_driver_s": gap_behind_driver,
                         "delta_to_pit_exit_s": delta_exit,
                         "rejoin_status": (
-                            "HAM rejoins BEHIND (in traffic)"
+                            f"{driver_code} rejoins BEHIND (in traffic)"
                             if delta_exit < 0
-                            else "HAM rejoins AHEAD (tight margin)"
+                            else f"{driver_code} rejoins AHEAD (tight margin)"
                         ),
                         "tyre_compound": r["tyre_compound"],
                         "tyre_age": r["tyre_age"],
                     }
                 )
 
-        # Tyre & Lap time
-        tyre_compound = ham_entry["tyre_compound"]
-        tyre_age = ham_entry["tyre_age"]
+        tyre_compound = focus_entry["tyre_compound"]
+        tyre_age = focus_entry["tyre_age"]
 
         last_lap_time = format_lap_time(lap.get("lap_duration"))
         if last_lap_time is None:
-            s1, s2, s3 = lap.get("duration_sector_1"), lap.get("duration_sector_2"), lap.get("duration_sector_3")
+            s1, s2, s3 = (
+                lap.get("duration_sector_1"),
+                lap.get("duration_sector_2"),
+                lap.get("duration_sector_3"),
+            )
             if all(isinstance(x, (int, float)) for x in (s1, s2, s3)):
                 last_lap_time = format_lap_time(float(s1) + float(s2) + float(s3))
+        if not last_lap_time:
+            last_lap_time = prev_lap_time or format_lap_time(default_lap_dur) or "1:33.000"
+        prev_lap_time = last_lap_time
 
         w_rec = find_latest_before(weather_indexed, target_dt)
-        weather = summarize_weather(w_rec) if w_rec else None
+        weather = summarize_weather(w_rec)
+
         track_status, active_track_status = determine_track_status(
-            ln, lap_start_dts.get(ln), lap_end_dts.get(ln), rc_by_lap, rc_indexed, active_track_status
+            ln,
+            lap_start_dts.get(ln),
+            lap_end_dts.get(ln),
+            rc_by_lap,
+            rc_indexed,
+            active_track_status,
+            driver_number,
         )
 
-        # Null-safety fallback guarantees
-        fb = FALLBACK_LAPS_35_42.get(ln, {})
-        if not lap_start_dts.get(ln) and fb.get("race_time"):
-            race_time = fb["race_time"]
-        if position is None:
-            position = fb.get("position", 2 if ln < 40 else 1)
-        if gap_ahead in (None, "N/A"):
-            gap_ahead = fb.get("gap_ahead", "LEADER" if position == 1 else "N/A")
-        if gap_behind in (None, "N/A"):
-            gap_behind = fb.get("gap_behind", "N/A")
-        if not last_lap_time:
-            last_lap_time = fb.get("last_lap_time") or prev_lap_time or "1:33.000"
-        prev_lap_time = last_lap_time
-        if weather is None:
-            weather = fb.get(
-                "weather",
-                {
-                    "air_temp_c": 16.0,
-                    "track_temp_c": 22.0,
-                    "humidity_pct": 75.0,
-                    "rainfall": 35 <= ln <= 41,
-                    "wind_speed_ms": 4.5,
-                    "summary": "Cloudy at Silverstone, Track 22.0°C",
-                },
-            )
-        if not track_status or (not rc_raw and fb.get("track_status")):
-            track_status = fb.get("track_status", active_track_status or "GREEN")
-
-        records.append(
+        laps_out.append(
             {
-                "race_name": RACE_NAME,
-                "driver": DRIVER_NAME,
+                "race_name": race_name,
+                "circuit_name": circuit_name,
+                "driver": driver_name,
+                "driver_code": driver_code,
+                "driver_number": driver_number,
+                "team": team,
                 "lap_number": ln,
                 "race_time": race_time,
                 "position": position,
@@ -908,7 +1167,7 @@ def build_race_data() -> tuple[list[dict[str, Any]], dict[str, Any]]:
                 "last_lap_time": last_lap_time,
                 "weather": weather,
                 "track_status": track_status,
-                "pit_loss_seconds": PIT_LOSS_SECONDS,
+                "pit_loss_seconds": pit_loss_seconds,
                 "rivals_ahead_behind": {
                     "ahead": rivals_ahead,
                     "behind": rivals_behind,
@@ -918,29 +1177,68 @@ def build_race_data() -> tuple[list[dict[str, Any]], dict[str, Any]]:
             }
         )
 
-    track_location = build_track_location(session_key, laps_by_num)
-    return records, track_location
+    track_coordinates, track_source = build_track_coordinates(race_cfg, session_key, laps_by_num)
+
+    return {
+        "meta": {
+            "id": race_id,
+            "race_name": race_name,
+            "circuit_name": circuit_name,
+            "driver": driver_name,
+            "driver_code": driver_code,
+            "driver_number": driver_number,
+            "team": team,
+            "team_color": team_color,
+            "pit_loss_seconds": pit_loss_seconds,
+            "default_lap": int(race_cfg["default_lap"]),
+            "total_laps": total_laps,
+            "track_source": track_source,
+        },
+        "track_coordinates": track_coordinates,
+        "highlight_anchors": race_cfg["highlight_anchors"],
+        "proactive_events": race_cfg["proactive_events"],
+        "laps": laps_out,
+    }
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Batch fetch classic F1 races from OpenF1 API")
+    parser.add_argument(
+        "--race",
+        help="Optional single race id to fetch (e.g. 2024_brazil). Defaults to all 5 races.",
+    )
+    args = parser.parse_args()
+
     root = Path(__file__).resolve().parent.parent
-    race_out = root / "public" / "race_data.json"
-    track_out = root / "public" / "track_location.json"
-    race_out.parent.mkdir(parents=True, exist_ok=True)
+    out_dir = root / "public" / "races"
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    records, track_location = build_race_data()
-    race_out.write_text(json.dumps(records, indent=2, ensure_ascii=False), encoding="utf-8")
-    track_out.write_text(json.dumps(track_location, indent=2, ensure_ascii=False), encoding="utf-8")
+    selected = [r for r in RACES if not args.race or r["id"] == args.race]
+    if not selected:
+        raise SystemExit(f"Unknown race id: {args.race}")
 
-    print(f"[INFO] Wrote {len(records)} laps to {race_out}")
-    print(f"[INFO] Wrote {len(track_location['points'])} track points ({track_location['source']}) to {track_out}")
-    for r in [x for x in records if x["lap_number"] in (10, 27, 38, 39, 40)]:
+    sessions_cache: dict[int, list[dict[str, Any]]] = {}
+
+    for race_cfg in selected:
+        race_id = race_cfg["id"]
+        print(f"\n[BATCH] === Fetching {race_cfg['race_name']} ({race_id}) ===")
+        payload = build_race_payload(race_cfg, sessions_cache)
+        out_path = out_dir / f"{race_id}.json"
+        out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         print(
-            f"  Lap {r['lap_number']} [{r['race_time']}]: P{r['position']} | "
-            f"Ahead={r['gap_ahead']} | Behind={r['gap_behind']} | "
-            f"{r['tyre_compound']}({r['tyre_age']}L) | "
-            f"PitExitCars={len(r['cars_around_pit_exit'])} | Cars={len(r['track_cars'])}"
+            f"[INFO] Wrote {out_path} | laps={len(payload['laps'])} | "
+            f"track_pts={len(payload['track_coordinates'])} ({payload['meta']['track_source']}) | "
+            f"events={len(payload['proactive_events'])}"
         )
+        default_lap = payload["meta"]["default_lap"]
+        sample = next((l for l in payload["laps"] if l["lap_number"] == default_lap), None)
+        if sample:
+            print(
+                f"  Default Lap {sample['lap_number']} [{sample['race_time']}]: "
+                f"P{sample['position']} | Ahead={sample['gap_ahead']} | Behind={sample['gap_behind']} | "
+                f"{sample['tyre_compound']}({sample['tyre_age']}L) | Status={sample['track_status']}"
+            )
+        time.sleep(0.5)
 
 
 if __name__ == "__main__":

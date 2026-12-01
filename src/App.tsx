@@ -18,13 +18,17 @@ import {
 import { PointsLeaderboard } from './components/PointsLeaderboard';
 import { SilverstoneTrackMap } from './components/SilverstoneTrackMap';
 import { useRadioEffects } from './hooks/useRadioEffects';
-import { RACE_EVENT_LAPS, useRaceRadio } from './hooks/useRaceRadio';
+import { DEFAULT_PROACTIVE_EVENTS, useRaceRadio } from './hooks/useRaceRadio';
 import {
   BUILTIN_SILVERSTONE_POINTS,
+  RACE_CATALOG,
   type AgentTelemetrySnapshot,
+  type ProactiveEventItem,
+  type RaceAnchorPoint,
+  type RaceDatasetPayload,
   type RaceLapTelemetry,
+  type RaceMeta,
   type TrackCar,
-  type TrackLocationPayload,
   type TrackPoint,
 } from './types/telemetry';
 
@@ -44,19 +48,27 @@ interface TranscriptEntry {
   lap?: number;
 }
 
-interface AnchorPoint {
-  id: string;
-  title: string;
-  subtitle: string;
-  lap: number;
-  accentClass: string;
-}
-
+const DEFAULT_RACE_ID = '2024_british';
 const DEFAULT_LAP = 38;
 const SECONDS_PER_LAP = 20.0; // 20 seconds real time per F1 race lap
 const ENV_AGENT_ID = (import.meta.env.VITE_ELEVENLABS_AGENT_ID as string | undefined)?.trim() ?? '';
 
-const TIMELINE_ANCHORS: AnchorPoint[] = [
+const DEFAULT_META: RaceMeta = {
+  id: DEFAULT_RACE_ID,
+  race_name: '2024 British GP',
+  circuit_name: 'Silverstone',
+  driver: 'Lewis Hamilton',
+  driver_code: 'HAM',
+  driver_number: 44,
+  team: 'Mercedes',
+  team_color: '#00D2BE',
+  pit_loss_seconds: 20.5,
+  default_lap: DEFAULT_LAP,
+  total_laps: 52,
+  track_source: 'builtin_silverstone',
+};
+
+const DEFAULT_ANCHORS: RaceAnchorPoint[] = [
   {
     id: 'early-stint',
     title: 'Early Stint',
@@ -149,6 +161,7 @@ function toAgentSnapshot(
   raceData: RaceLapTelemetry[],
   lapIndex: number,
   lapData: RaceLapTelemetry | null,
+  raceMeta: RaceMeta,
   liveRaceTime?: string
 ): AgentTelemetrySnapshot | null {
   if (!lapData) return null;
@@ -164,6 +177,13 @@ function toAgentSnapshot(
     }));
   return {
     ...rest,
+    race_name: raceMeta.race_name,
+    circuit_name: raceMeta.circuit_name,
+    driver: raceMeta.driver,
+    driver_code: raceMeta.driver_code,
+    driver_number: raceMeta.driver_number,
+    team: raceMeta.team,
+    pit_loss_seconds: rest.pit_loss_seconds ?? raceMeta.pit_loss_seconds,
     race_time: liveRaceTime ?? rest.race_time,
     recent_laps_trend,
   };
@@ -174,10 +194,14 @@ function formatNowTime(): string {
 }
 
 function PitWallDashboard() {
+  const [selectedRaceId, setSelectedRaceId] = useState<string>(DEFAULT_RACE_ID);
+  const [raceMeta, setRaceMeta] = useState<RaceMeta>(DEFAULT_META);
+  const [highlightAnchors, setHighlightAnchors] = useState<RaceAnchorPoint[]>(DEFAULT_ANCHORS);
+  const [proactiveEvents, setProactiveEvents] = useState<ProactiveEventItem[]>(DEFAULT_PROACTIVE_EVENTS);
   const [raceData, setRaceData] = useState<RaceLapTelemetry[]>([]);
   const [trackPoints, setTrackPoints] = useState<TrackPoint[]>(BUILTIN_SILVERSTONE_POINTS);
-  const [pitLanePoints, setPitLanePoints] = useState<TrackPoint[]>([]);
-  const [pitBoxPoint, setPitBoxPoint] = useState<TrackPoint | null>(null);
+  const [pitLanePoints] = useState<TrackPoint[]>([]);
+  const [pitBoxPoint] = useState<TrackPoint | null>(null);
   const [trackSource, setTrackSource] = useState<string>('builtin_silverstone');
   const [lapProgress, setLapProgress] = useState<number>(DEFAULT_LAP);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
@@ -192,59 +216,80 @@ function PitWallDashboard() {
 
   const activeAgentId = (manualAgentId || ENV_AGENT_ID).trim();
 
-  // Load race telemetry and Silverstone track path
+  // Unified ref for Pause & Ask Engineer + ElevenLabs clientTool (avoids stale closures)
+  const lapDataRef = useRef<AgentTelemetrySnapshot | null>(null);
+  const currentLapRef = useRef<number>(DEFAULT_LAP);
+  const hasDoneRadioCheckRef = useRef<boolean>(false);
+  const firstMessageOverrideBlockedRef = useRef<boolean>(false);
+
+  // Load selected race JSON dataset from /races/<id>.json
   useEffect(() => {
     let cancelled = false;
-    async function loadAll() {
+    async function loadRaceDataset() {
+      const url = `/races/${selectedRaceId}.json`;
       try {
         setLoading(true);
-        const [raceRes, trackRes] = await Promise.all([
-          fetch('/race_data.json'),
-          fetch('/track_location.json').catch(() => null),
-        ]);
-
-        if (!raceRes.ok) {
-          throw new Error(`HTTP ${raceRes.status} while loading /race_data.json`);
+        const res = await fetch(url);
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status} while loading ${url}`);
         }
-        const json: RaceLapTelemetry[] = await raceRes.json();
+        const payload: RaceDatasetPayload = await res.json();
+        if (cancelled) return;
 
-        let loadedPoints = BUILTIN_SILVERSTONE_POINTS;
-        let loadedPitLane: TrackPoint[] = [];
-        let loadedPitBox: TrackPoint | null = null;
-        let loadedSource = 'builtin_silverstone';
-        if (trackRes && trackRes.ok) {
-          const trackJson: TrackLocationPayload = await trackRes.json();
-          if (Array.isArray(trackJson.points) && trackJson.points.length >= 12) {
-            loadedPoints = trackJson.points;
-            loadedSource = trackJson.source || 'openf1_location';
-          }
-          if (Array.isArray(trackJson.pit_lane) && trackJson.pit_lane.length >= 2) {
-            loadedPitLane = trackJson.pit_lane;
-          }
-          if (
-            trackJson.pit_box &&
-            typeof trackJson.pit_box.x === 'number' &&
-            typeof trackJson.pit_box.y === 'number'
-          ) {
-            loadedPitBox = trackJson.pit_box;
-          }
-        }
+        const nextMeta: RaceMeta = {
+          ...DEFAULT_META,
+          ...payload.meta,
+        };
+        const nextLaps = Array.isArray(payload.laps) ? payload.laps : [];
+        const nextPoints =
+          Array.isArray(payload.track_coordinates) && payload.track_coordinates.length >= 12
+            ? payload.track_coordinates
+            : BUILTIN_SILVERSTONE_POINTS;
+        const nextAnchors =
+          Array.isArray(payload.highlight_anchors) && payload.highlight_anchors.length > 0
+            ? payload.highlight_anchors
+            : DEFAULT_ANCHORS;
+        const nextEvents = Array.isArray(payload.proactive_events)
+          ? payload.proactive_events
+          : DEFAULT_PROACTIVE_EVENTS;
 
-        if (!cancelled) {
-          setRaceData(json);
-          setTrackPoints(loadedPoints);
-          setPitLanePoints(loadedPitLane);
-          setPitBoxPoint(loadedPitBox);
-          setTrackSource(loadedSource);
-          const hasDefault = json.some((item) => item.lap_number === DEFAULT_LAP);
-          if (!hasDefault && json.length > 0) {
-            setLapProgress(json[0].lap_number);
-          }
-          setLoadError(null);
-        }
+        const targetDefaultLap = nextMeta.default_lap ?? nextAnchors[0]?.lap ?? 1;
+        const hasTarget = nextLaps.some((item) => item.lap_number === targetDefaultLap);
+        const initialLap = hasTarget
+          ? targetDefaultLap
+          : nextLaps.length > 0
+          ? nextLaps[0].lap_number
+          : 1;
+        const initialIdx = Math.max(
+          0,
+          nextLaps.findIndex((item) => item.lap_number === initialLap)
+        );
+        const initialLapData = nextLaps[initialIdx] ?? null;
+
+        setRaceMeta(nextMeta);
+        setRaceData(nextLaps);
+        setTrackPoints(nextPoints);
+        setTrackSource(nextMeta.track_source || 'openf1_location');
+        setHighlightAnchors(nextAnchors);
+        setProactiveEvents(nextEvents);
+        setLapProgress(initialLap);
+        setLockedSnapshotTime(null);
+        setLoadError(null);
+
+        // Immediately sync refs so get_telemetry_snapshot never serves stale race data
+        currentLapRef.current = initialLap;
+        lapDataRef.current = toAgentSnapshot(
+          nextLaps,
+          initialIdx,
+          initialLapData,
+          nextMeta,
+          initialLapData?.race_time
+        );
+
+        document.title = `F1 Pit Wall // #${nextMeta.driver_number} ${nextMeta.driver} — ${nextMeta.race_name}`;
       } catch (err) {
         if (!cancelled) {
-          setLoadError(err instanceof Error ? err.message : 'Failed to load telemetry JSON');
+          setLoadError(err instanceof Error ? err.message : `Failed to load ${url}`);
         }
       } finally {
         if (!cancelled) {
@@ -252,14 +297,14 @@ function PitWallDashboard() {
         }
       }
     }
-    loadAll();
+    void loadRaceDataset();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [selectedRaceId]);
 
   const minLap = raceData.length > 0 ? raceData[0].lap_number : 1;
-  const maxLap = raceData.length > 0 ? raceData[raceData.length - 1].lap_number : 52;
+  const maxLap = raceData.length > 0 ? raceData[raceData.length - 1].lap_number : raceMeta.total_laps ?? 52;
 
   const currentLap = Math.min(maxLap, Math.max(minLap, Math.floor(lapProgress)));
   const hamLapFraction = Math.max(0, Math.min(0.9999, lapProgress - Math.floor(lapProgress)));
@@ -291,15 +336,16 @@ function PitWallDashboard() {
     return currentLapData.track_cars.map((car) => {
       const nextCar = nextByDriver.get(car.driver_number);
       if (!nextCar) return car;
-      const gapDiff = nextCar.gap_to_ham_s - car.gap_to_ham_s;
+      const curGap = car.gap_to_driver_s ?? car.gap_to_ham_s ?? 0;
+      const nextGap = nextCar.gap_to_driver_s ?? nextCar.gap_to_ham_s ?? 0;
+      const gapDiff = nextGap - curGap;
       const leaderDiff = nextCar.gap_to_leader_s - car.gap_to_leader_s;
+      const interpolatedGap = Math.abs(gapDiff) > 25 ? curGap : curGap + gapDiff * hamLapFraction;
       // Only interpolate reasonable non-lap-wrap gap changes
       return {
         ...car,
-        gap_to_ham_s:
-          Math.abs(gapDiff) > 25
-            ? car.gap_to_ham_s
-            : car.gap_to_ham_s + gapDiff * hamLapFraction,
+        gap_to_driver_s: interpolatedGap,
+        gap_to_ham_s: interpolatedGap,
         gap_to_leader_s:
           Math.abs(leaderDiff) > 25
             ? car.gap_to_leader_s
@@ -334,15 +380,16 @@ function PitWallDashboard() {
     return () => cancelAnimationFrame(rafId);
   }, [isPlaying, raceData.length, maxLap]);
 
-  // Unified ref for Pause & Ask Engineer + ElevenLabs clientTool (avoids stale closures)
-  const lapDataRef = useRef<AgentTelemetrySnapshot | null>(null);
-  const currentLapRef = useRef<number>(currentLap);
-  const hasDoneRadioCheckRef = useRef<boolean>(false);
-  const firstMessageOverrideBlockedRef = useRef<boolean>(false);
   useEffect(() => {
     currentLapRef.current = currentLap;
-    lapDataRef.current = toAgentSnapshot(raceData, currentLapIndex, currentLapData, liveRaceTime);
-  }, [raceData, currentLapIndex, currentLap, currentLapData, liveRaceTime]);
+    lapDataRef.current = toAgentSnapshot(
+      raceData,
+      currentLapIndex,
+      currentLapData,
+      raceMeta,
+      liveRaceTime
+    );
+  }, [raceData, raceMeta, currentLapIndex, currentLap, currentLapData, liveRaceTime]);
 
   const appendTranscript = useCallback(
     (role: TranscriptEntry['role'], text: string, lap?: number) => {
@@ -465,8 +512,10 @@ function PitWallDashboard() {
     enabled: audioFxEnabled,
   });
 
-  useRaceRadio({
+  const { resetTriggeredEvents } = useRaceRadio({
+    raceId: selectedRaceId,
     currentLap,
+    proactiveEvents,
     status: conversation.status,
     isSpeaking: conversation.isSpeaking,
     sendUserMessage: conversation.sendUserMessage,
@@ -474,6 +523,32 @@ function PitWallDashboard() {
       appendTranscript('proactive', eventPrompt.replace(/^\[RACE EVENT\]\s*/i, ''), lap);
     },
   });
+
+  const handleRaceChange = useCallback(
+    (nextRaceId: string) => {
+      if (nextRaceId === selectedRaceId) return;
+
+      // 1. Pause playback and clear triggered proactive events
+      setIsPlaying(false);
+      resetTriggeredEvents();
+      setLockedSnapshotTime(null);
+      setToolLogs([]);
+
+      // 2. End active voice session if connected/connecting to prevent context bleed across races
+      if (conversation.status === 'connected' || conversation.status === 'connecting') {
+        void conversation.endSession();
+        const nextRaceLabel =
+          RACE_CATALOG.find((r) => r.id === nextRaceId)?.race_name ?? nextRaceId;
+        appendTranscript(
+          'system',
+          `Switched to ${nextRaceLabel} — closed previous radio session to prevent context bleed`
+        );
+      }
+
+      setSelectedRaceId(nextRaceId);
+    },
+    [appendTranscript, conversation, resetTriggeredEvents, selectedRaceId]
+  );
 
   const startVoiceSession = useCallback(async () => {
     if (!activeAgentId) {
@@ -491,7 +566,7 @@ function PitWallDashboard() {
           ? {
               overrides: {
                 agent: {
-                  firstMessage: `Lap ${currentLapRef.current} live, go ahead.`,
+                  firstMessage: `Lap ${currentLapRef.current} live at ${raceMeta.circuit_name}, go ahead.`,
                 },
               },
             }
@@ -504,14 +579,20 @@ function PitWallDashboard() {
           : 'Unable to access microphone or connect to ElevenLabs Agent. Check browser permissions and network.';
       setAgentError(msg);
     }
-  }, [activeAgentId, conversation]);
+  }, [activeAgentId, conversation, raceMeta.circuit_name]);
 
   // Core Interaction: Pause & Ask Engineer (Button + Spacebar)
   const handlePauseAndAsk = useCallback(async () => {
     setIsPlaying(false);
 
     // Lock the exact paused instant into lapDataRef immediately
-    const locked = toAgentSnapshot(raceData, currentLapIndex, currentLapData, liveRaceTime);
+    const locked = toAgentSnapshot(
+      raceData,
+      currentLapIndex,
+      currentLapData,
+      raceMeta,
+      liveRaceTime
+    );
     lapDataRef.current = locked;
     currentLapRef.current = currentLap;
     setLockedSnapshotTime(liveRaceTime);
@@ -529,7 +610,7 @@ function PitWallDashboard() {
         `Snapshot updated & locked at Lap ${locked?.lap_number} (${locked?.race_time})`
       );
     }
-  }, [appendTranscript, conversation, currentLap, currentLapData, currentLapIndex, liveRaceTime, raceData, startVoiceSession]);
+  }, [appendTranscript, conversation, currentLap, currentLapData, currentLapIndex, liveRaceTime, raceData, raceMeta, startVoiceSession]);
 
   // Spacebar shortcut for Pause & Ask Engineer
   useEffect(() => {
@@ -560,6 +641,10 @@ function PitWallDashboard() {
 
   const flagMeta = getTrackFlagMeta(currentLapData?.track_status ?? 'GREEN');
   const lapDurationSec = parseLapTimeSeconds(currentLapData?.last_lap_time);
+  const proactiveEventLaps = useMemo(
+    () => proactiveEvents.map((e) => e.lap).sort((a, b) => a - b),
+    [proactiveEvents]
+  );
 
   return (
     <div className="min-h-screen bg-[#080A0F] text-zinc-100 flex flex-col">
@@ -574,14 +659,26 @@ function PitWallDashboard() {
                 <div className="flex items-center gap-2 text-[10px] font-bold tracking-[0.22em] uppercase text-[#00D2BE]">
                   <span>F1 PIT WALL TELEMETRY</span>
                   <span className="text-zinc-600">•</span>
-                  <span>2024 BRITISH GP · SILVERSTONE</span>
+                  <select
+                    aria-label="Race Selector"
+                    value={selectedRaceId}
+                    onChange={(e) => handleRaceChange(e.target.value)}
+                    disabled={loading}
+                    className="bg-[#131926] text-[#00D2BE] border border-zinc-700/80 hover:border-[#00D2BE]/60 focus:border-[#00D2BE] focus:outline-none rounded-md px-2 py-0.5 text-[10px] font-bold tracking-[0.16em] uppercase cursor-pointer transition disabled:opacity-60"
+                  >
+                    {RACE_CATALOG.map((race) => (
+                      <option key={race.id} value={race.id} className="bg-[#0C1018] text-zinc-100">
+                        {race.label}
+                      </option>
+                    ))}
+                  </select>
                 </div>
                 <div className="flex items-center gap-2.5 mt-0.5">
                   <span className="px-2 py-0.5 text-xs font-black bg-lime-400/15 text-lime-300 border border-lime-400/40 rounded">
-                    #44 HAM
+                    #{raceMeta.driver_number} {raceMeta.driver_code}
                   </span>
                   <h1 className="text-base sm:text-lg font-bold text-white tracking-tight">
-                    Lewis Hamilton
+                    {raceMeta.driver}
                   </h1>
                   <span
                     className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-bold ${flagMeta.pillClass}`}
@@ -772,7 +869,7 @@ function PitWallDashboard() {
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 mr-1">
                   KEY MOMENTS:
                 </span>
-                {TIMELINE_ANCHORS.map((anchor) => {
+                {highlightAnchors.map((anchor) => {
                   const isActive = currentLap === anchor.lap;
                   return (
                     <button
@@ -818,9 +915,12 @@ function PitWallDashboard() {
 
         {/* Core Visual Section: Large Horizontal Silverstone Track Map + Weather HUD (Left) + F1 Broadcast Top-10 Leaderboard (Right) */}
         <section className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-stretch">
-          {/* Left / Main Visual: Landscape Silverstone Track Map with Top-Right Weather HUD */}
+          {/* Left / Main Visual: Landscape Track Map with Top-Right Weather HUD */}
           <div className="xl:col-span-7">
             <SilverstoneTrackMap
+              circuitName={raceMeta.circuit_name}
+              driverCode={raceMeta.driver_code}
+              driverNumber={raceMeta.driver_number}
               trackPoints={trackPoints}
               pitLanePoints={pitLanePoints}
               pitBoxPoint={pitBoxPoint}
@@ -828,7 +928,7 @@ function PitWallDashboard() {
               cars={interpolatedCars}
               hamLapFraction={hamLapFraction}
               lapDurationSeconds={lapDurationSec}
-              pitLossSeconds={currentLapData?.pit_loss_seconds ?? 20.5}
+              pitLossSeconds={currentLapData?.pit_loss_seconds ?? raceMeta.pit_loss_seconds}
               carsAroundPitExit={currentLapData?.cars_around_pit_exit ?? []}
               isPlaying={isPlaying}
               isRainfall={Boolean(currentLapData?.weather?.rainfall)}
@@ -841,12 +941,14 @@ function PitWallDashboard() {
           {/* Right: F1 Broadcast Points-Zone Leaderboard (P1 - P10) */}
           <div className="xl:col-span-5">
             <PointsLeaderboard
+              driverCode={raceMeta.driver_code}
+              driverNumber={raceMeta.driver_number}
               cars={interpolatedCars}
               previousCars={previousLapData?.track_cars ?? []}
               lapNumber={currentLap}
               tyreCompound={currentLapData?.tyre_compound}
               tyreAge={currentLapData?.tyre_age}
-              pitLossSeconds={currentLapData?.pit_loss_seconds}
+              pitLossSeconds={currentLapData?.pit_loss_seconds ?? raceMeta.pit_loss_seconds}
               gapAhead={currentLapData?.gap_ahead}
               gapBehind={currentLapData?.gap_behind}
               hamPosition={currentLapData?.position}
@@ -889,7 +991,7 @@ function PitWallDashboard() {
                     Click &ldquo;Open Radio / Pause &amp; Ask&rdquo; anytime to start, or &ldquo;End Radio&rdquo; to hang up. Tool:{' '}
                     <code className="text-[#00D2BE] font-mono">get_telemetry_snapshot</code> · Proactive Callouts:{' '}
                     <span className="font-mono text-yellow-300">
-                      {RACE_EVENT_LAPS.map((l) => `L${l}`).join(' / ')}
+                      {proactiveEventLaps.map((l) => `L${l}`).join(' / ')}
                     </span>
                   </p>
                 </div>
@@ -981,7 +1083,7 @@ function PitWallDashboard() {
                       </span>
                     ) : (
                       <span className="font-bold text-[10px] uppercase mr-2">
-                        {t.role === 'agent' ? 'BONO' : t.role === 'user' ? 'HAM' : 'SYS'}
+                        {t.role === 'agent' ? 'BONO' : t.role === 'user' ? raceMeta.driver_code : 'SYS'}
                       </span>
                     )}
                     <span>{t.text}</span>
@@ -1007,7 +1109,7 @@ function PitWallDashboard() {
               {toolLogs.length === 0 ? (
                 <pre className="text-[10px] text-zinc-400 overflow-x-auto">
                   {JSON.stringify(
-                    toAgentSnapshot(raceData, currentLapIndex, currentLapData, liveRaceTime),
+                    toAgentSnapshot(raceData, currentLapIndex, currentLapData, raceMeta, liveRaceTime),
                     null,
                     2
                   )}
