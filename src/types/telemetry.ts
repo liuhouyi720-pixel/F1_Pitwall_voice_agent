@@ -38,6 +38,7 @@ export interface TrackCar {
   tyre_age: number;
   team_color: string;
   is_hamilton: boolean;
+  last_lap_time?: string | null;
 }
 
 export interface RaceLapTelemetry {
@@ -84,6 +85,8 @@ export interface TrackLocationPayload {
   source: string;
   viewBox: string;
   points: TrackPoint[];
+  pit_box?: TrackPoint;
+  pit_lane?: TrackPoint[];
 }
 
 export const BUILTIN_SILVERSTONE_POINTS: TrackPoint[] = [

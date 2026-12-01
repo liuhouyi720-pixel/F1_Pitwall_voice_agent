@@ -559,7 +559,10 @@ def build_race_data() -> tuple[list[dict[str, Any]], dict[str, Any]]:
     session_key = resolve_silverstone_2024_session()
 
     drivers_raw = fetch_json("drivers", {"session_key": session_key})
-    laps_ham_raw = fetch_json("laps", {"session_key": session_key, "driver_number": DRIVER_NUMBER})
+    laps_all_raw = fetch_json("laps", {"session_key": session_key})
+    laps_ham_raw = [l for l in laps_all_raw if l.get("driver_number") == DRIVER_NUMBER]
+    if not laps_ham_raw:
+        laps_ham_raw = fetch_json("laps", {"session_key": session_key, "driver_number": DRIVER_NUMBER})
     stints_all_raw = fetch_json("stints", {"session_key": session_key})
     weather_raw = fetch_json("weather", {"session_key": session_key})
     rc_raw = fetch_json("race_control", {"session_key": session_key})
@@ -592,6 +595,21 @@ def build_race_data() -> tuple[list[dict[str, Any]], dict[str, Any]]:
         ln = l.get("lap_number")
         if isinstance(ln, int):
             laps_by_num[ln] = l
+
+    driver_lap_times: dict[tuple[int, int], str] = {}
+    for l in laps_all_raw:
+        dn = l.get("driver_number")
+        ln = l.get("lap_number")
+        if not isinstance(dn, int) or not isinstance(ln, int):
+            continue
+        dur = l.get("lap_duration")
+        if not isinstance(dur, (int, float)) or dur <= 0:
+            s1, s2, s3 = l.get("duration_sector_1"), l.get("duration_sector_2"), l.get("duration_sector_3")
+            if all(isinstance(x, (int, float)) for x in (s1, s2, s3)):
+                dur = float(s1) + float(s2) + float(s3)
+        formatted = format_lap_time(dur)
+        if formatted:
+            driver_lap_times[(dn, ln)] = formatted
 
     stints_by_driver: dict[int, list[dict[str, Any]]] = {}
     for s in stints_all_raw:
@@ -758,6 +776,7 @@ def build_race_data() -> tuple[list[dict[str, Any]], dict[str, Any]]:
                     "tyre_age": r["tyre_age"],
                     "team_color": r["team_color"],
                     "is_hamilton": r["is_hamilton"],
+                    "last_lap_time": driver_lap_times.get((r["driver_number"], ln)),
                 }
             )
 

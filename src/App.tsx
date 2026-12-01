@@ -4,26 +4,18 @@ import {
   AlertTriangle,
   ChevronLeft,
   ChevronRight,
-  CircleDot,
   Clock,
-  CloudRain,
-  Droplets,
-  Flag,
-  Gauge,
   Mic,
   MicOff,
   Pause,
   PhoneOff,
   Play,
   Radio,
-  Sun,
   Terminal,
-  Thermometer,
-  Timer,
   Volume2,
   VolumeX,
-  Wind,
 } from 'lucide-react';
+import { PointsLeaderboard } from './components/PointsLeaderboard';
 import { SilverstoneTrackMap } from './components/SilverstoneTrackMap';
 import { useRadioEffects } from './hooks/useRadioEffects';
 import { RACE_EVENT_LAPS, useRaceRadio } from './hooks/useRaceRadio';
@@ -87,61 +79,6 @@ const TIMELINE_ANCHORS: AnchorPoint[] = [
     accentClass: 'border-lime-400/45 bg-lime-400/12 text-lime-200 hover:bg-lime-400/20',
   },
 ];
-
-function getTyreStyle(compound: string): {
-  label: string;
-  ringClass: string;
-  badgeClass: string;
-  dotColor: string;
-} {
-  const upper = compound.toUpperCase();
-  if (upper.includes('SOFT')) {
-    return {
-      label: 'S · SOFT',
-      ringClass: 'border-red-500 text-red-400 shadow-[0_0_16px_rgba(239,68,68,0.28)]',
-      badgeClass: 'bg-red-500/15 text-red-300 border-red-500/40',
-      dotColor: '#ef4444',
-    };
-  }
-  if (upper.includes('MEDIUM')) {
-    return {
-      label: 'M · MEDIUM',
-      ringClass: 'border-amber-400 text-amber-300 shadow-[0_0_16px_rgba(251,191,36,0.25)]',
-      badgeClass: 'bg-amber-400/15 text-amber-200 border-amber-400/40',
-      dotColor: '#facc15',
-    };
-  }
-  if (upper.includes('HARD')) {
-    return {
-      label: 'H · HARD',
-      ringClass: 'border-zinc-200 text-zinc-100 shadow-[0_0_16px_rgba(244,244,245,0.2)]',
-      badgeClass: 'bg-zinc-200/15 text-zinc-100 border-zinc-300/40',
-      dotColor: '#f4f4f5',
-    };
-  }
-  if (upper.includes('INTER')) {
-    return {
-      label: 'I · INTER',
-      ringClass: 'border-emerald-400 text-emerald-300 shadow-[0_0_16px_rgba(52,211,153,0.28)]',
-      badgeClass: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40',
-      dotColor: '#10b981',
-    };
-  }
-  if (upper.includes('WET')) {
-    return {
-      label: 'W · WET',
-      ringClass: 'border-sky-400 text-sky-300 shadow-[0_0_16px_rgba(56,189,248,0.28)]',
-      badgeClass: 'bg-sky-500/15 text-sky-300 border-sky-500/40',
-      dotColor: '#38bdf8',
-    };
-  }
-  return {
-    label: upper || 'UNKNOWN',
-    ringClass: 'border-zinc-500 text-zinc-300',
-    badgeClass: 'bg-zinc-700/30 text-zinc-300 border-zinc-600',
-    dotColor: '#a1a1aa',
-  };
-}
 
 function getTrackFlagMeta(trackStatus: string): {
   shortFlag: string;
@@ -239,6 +176,8 @@ function formatNowTime(): string {
 function PitWallDashboard() {
   const [raceData, setRaceData] = useState<RaceLapTelemetry[]>([]);
   const [trackPoints, setTrackPoints] = useState<TrackPoint[]>(BUILTIN_SILVERSTONE_POINTS);
+  const [pitLanePoints, setPitLanePoints] = useState<TrackPoint[]>([]);
+  const [pitBoxPoint, setPitBoxPoint] = useState<TrackPoint | null>(null);
   const [trackSource, setTrackSource] = useState<string>('builtin_silverstone');
   const [lapProgress, setLapProgress] = useState<number>(DEFAULT_LAP);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
@@ -270,6 +209,8 @@ function PitWallDashboard() {
         const json: RaceLapTelemetry[] = await raceRes.json();
 
         let loadedPoints = BUILTIN_SILVERSTONE_POINTS;
+        let loadedPitLane: TrackPoint[] = [];
+        let loadedPitBox: TrackPoint | null = null;
         let loadedSource = 'builtin_silverstone';
         if (trackRes && trackRes.ok) {
           const trackJson: TrackLocationPayload = await trackRes.json();
@@ -277,11 +218,23 @@ function PitWallDashboard() {
             loadedPoints = trackJson.points;
             loadedSource = trackJson.source || 'openf1_location';
           }
+          if (Array.isArray(trackJson.pit_lane) && trackJson.pit_lane.length >= 2) {
+            loadedPitLane = trackJson.pit_lane;
+          }
+          if (
+            trackJson.pit_box &&
+            typeof trackJson.pit_box.x === 'number' &&
+            typeof trackJson.pit_box.y === 'number'
+          ) {
+            loadedPitBox = trackJson.pit_box;
+          }
         }
 
         if (!cancelled) {
           setRaceData(json);
           setTrackPoints(loadedPoints);
+          setPitLanePoints(loadedPitLane);
+          setPitBoxPoint(loadedPitBox);
           setTrackSource(loadedSource);
           const hasDefault = json.some((item) => item.lap_number === DEFAULT_LAP);
           if (!hasDefault && json.length > 0) {
@@ -339,11 +292,18 @@ function PitWallDashboard() {
       const nextCar = nextByDriver.get(car.driver_number);
       if (!nextCar) return car;
       const gapDiff = nextCar.gap_to_ham_s - car.gap_to_ham_s;
+      const leaderDiff = nextCar.gap_to_leader_s - car.gap_to_leader_s;
       // Only interpolate reasonable non-lap-wrap gap changes
-      if (Math.abs(gapDiff) > 25) return car;
       return {
         ...car,
-        gap_to_ham_s: car.gap_to_ham_s + gapDiff * hamLapFraction,
+        gap_to_ham_s:
+          Math.abs(gapDiff) > 25
+            ? car.gap_to_ham_s
+            : car.gap_to_ham_s + gapDiff * hamLapFraction,
+        gap_to_leader_s:
+          Math.abs(leaderDiff) > 25
+            ? car.gap_to_leader_s
+            : car.gap_to_leader_s + leaderDiff * hamLapFraction,
       };
     });
   }, [currentLapData, nextLapData, hamLapFraction]);
@@ -598,7 +558,6 @@ function PitWallDashboard() {
     [minLap, maxLap]
   );
 
-  const tyreStyle = getTyreStyle(currentLapData?.tyre_compound ?? '');
   const flagMeta = getTrackFlagMeta(currentLapData?.track_status ?? 'GREEN');
   const lapDurationSec = parseLapTimeSeconds(currentLapData?.last_lap_time);
 
@@ -606,7 +565,7 @@ function PitWallDashboard() {
     <div className="min-h-screen bg-[#080A0F] text-zinc-100 flex flex-col">
       {/* Top Broadcast Header + Interactive Race Timeline */}
       <header className="border-b border-zinc-800/80 bg-[#0C1018]/95 backdrop-blur sticky top-0 z-30">
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 pt-3 pb-3.5 space-y-3">
+        <div className="max-w-[1600px] mx-auto px-4 sm:px-6 pt-3 pb-3.5 space-y-3">
           {/* Row 1: Identity, Live Clock/Lap, and Primary Actions */}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3">
@@ -849,7 +808,7 @@ function PitWallDashboard() {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-5 space-y-5">
+      <main className="flex-1 max-w-[1600px] w-full mx-auto px-4 sm:px-6 py-5 space-y-5">
         {loadError && (
           <div className="rounded-xl border border-red-500/40 bg-red-950/30 p-4 flex items-center gap-3 text-red-200 text-sm">
             <AlertTriangle className="w-5 h-5 text-red-400 shrink-0" />
@@ -857,12 +816,14 @@ function PitWallDashboard() {
           </div>
         )}
 
-        {/* Core Visual Section: Top-Down Silverstone Track Map (Left) + 4 Core Telemetry Cards (Right) */}
+        {/* Core Visual Section: Large Horizontal Silverstone Track Map + Weather HUD (Left) + F1 Broadcast Top-10 Leaderboard (Right) */}
         <section className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-stretch">
-          {/* Left / Main Visual: Top-Down Silverstone Map */}
+          {/* Left / Main Visual: Landscape Silverstone Track Map with Top-Right Weather HUD */}
           <div className="xl:col-span-7">
             <SilverstoneTrackMap
               trackPoints={trackPoints}
+              pitLanePoints={pitLanePoints}
+              pitBoxPoint={pitBoxPoint}
               trackSource={trackSource}
               cars={interpolatedCars}
               hamLapFraction={hamLapFraction}
@@ -871,233 +832,26 @@ function PitWallDashboard() {
               carsAroundPitExit={currentLapData?.cars_around_pit_exit ?? []}
               isPlaying={isPlaying}
               isRainfall={Boolean(currentLapData?.weather?.rainfall)}
+              weather={currentLapData?.weather ?? null}
+              trackStatus={currentLapData?.track_status}
               lapNumber={currentLap}
             />
           </div>
 
-          {/* Right: 4 Core Telemetry & Strategy Cards */}
-          <div className="xl:col-span-5 grid grid-cols-1 sm:grid-cols-2 gap-4">
-            {/* Card 1: Gaps & Rivals */}
-            <div className="rounded-2xl bg-[#11151F] border border-zinc-800/90 p-4 flex flex-col justify-between relative overflow-hidden">
-              <div className="absolute top-0 left-0 right-0 h-0.5 bg-[#00D2BE]" />
-              <div>
-                <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-widest text-zinc-400">
-                  <span>POSITION &amp; GAPS</span>
-                  <Gauge className="w-4 h-4 text-[#00D2BE]" />
-                </div>
-                <div className="mt-2.5 flex items-baseline gap-2.5">
-                  <span className="text-4xl font-black tabular-nums text-white">
-                    P{currentLapData?.position ?? '-'}
-                  </span>
-                  {previousLapData?.position != null &&
-                    currentLapData?.position != null &&
-                    previousLapData.position !== currentLapData.position && (
-                      <span
-                        className={`text-[11px] font-bold px-2 py-0.5 rounded ${
-                          currentLapData.position < previousLapData.position
-                            ? 'bg-emerald-500/20 text-emerald-300'
-                            : 'bg-red-500/20 text-red-300'
-                        }`}
-                      >
-                        {currentLapData.position < previousLapData.position
-                          ? `▲ +${previousLapData.position - currentLapData.position}`
-                          : `▼ -${currentLapData.position - previousLapData.position}`}
-                      </span>
-                    )}
-                </div>
-
-                <div className="mt-3 grid grid-cols-2 gap-2 text-xs">
-                  <div className="bg-zinc-900/70 rounded-lg p-2 border border-zinc-800/80">
-                    <div className="text-[10px] text-zinc-500 font-semibold">AHEAD</div>
-                    <div className="font-mono font-bold text-emerald-300 mt-0.5">
-                      {currentLapData?.gap_ahead ?? 'N/A'}
-                    </div>
-                  </div>
-                  <div className="bg-zinc-900/70 rounded-lg p-2 border border-zinc-800/80">
-                    <div className="text-[10px] text-zinc-500 font-semibold">BEHIND</div>
-                    <div className="font-mono font-bold text-amber-300 mt-0.5">
-                      {currentLapData?.gap_behind ?? 'N/A'}
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* Rivals Ahead / Behind */}
-              <div className="mt-3 pt-2.5 border-t border-zinc-800/80 space-y-1 text-[11px]">
-                <div className="text-[10px] uppercase tracking-wider text-zinc-500 font-semibold">
-                  NEAREST RIVALS
-                </div>
-                {currentLapData?.rivals_ahead_behind.ahead.slice(0, 1).map((r) => (
-                  <div key={`a-${r.driver_number}`} className="flex justify-between font-mono text-zinc-300">
-                    <span>
-                      P{r.position} {r.driver_code} · {r.tyre_compound.slice(0, 1)}({r.tyre_age}L)
-                    </span>
-                    <span className="text-emerald-300">{r.gap_display}</span>
-                  </div>
-                ))}
-                {currentLapData?.rivals_ahead_behind.behind.slice(0, 1).map((r) => (
-                  <div key={`b-${r.driver_number}`} className="flex justify-between font-mono text-zinc-300">
-                    <span>
-                      P{r.position} {r.driver_code} · {r.tyre_compound.slice(0, 1)}({r.tyre_age}L)
-                    </span>
-                    <span className="text-amber-300">{r.gap_display}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            {/* Card 2: Tyre & Pit Window Strategy */}
-            <div className="rounded-2xl bg-[#11151F] border border-zinc-800/90 p-4 flex flex-col justify-between relative overflow-hidden">
-              <div
-                className="absolute top-0 left-0 right-0 h-0.5"
-                style={{ backgroundColor: tyreStyle.dotColor }}
-              />
-              <div>
-                <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-widest text-zinc-400">
-                  <span>TYRE &amp; PIT LOSS</span>
-                  <CircleDot className="w-4 h-4 text-zinc-400" />
-                </div>
-
-                <div className="mt-3 flex items-center gap-3">
-                  <div
-                    className={`w-12 h-12 rounded-full border-4 flex items-center justify-center font-black text-base bg-zinc-950 shrink-0 ${tyreStyle.ringClass}`}
-                  >
-                    {(currentLapData?.tyre_compound ?? '?').slice(0, 1)}
-                  </div>
-                  <div>
-                    <div
-                      className={`inline-flex px-2 py-0.5 rounded border text-[11px] font-bold ${tyreStyle.badgeClass}`}
-                    >
-                      {tyreStyle.label}
-                    </div>
-                    <div className="mt-1 text-xl font-black tabular-nums text-white">
-                      {currentLapData?.tyre_age ?? 0}{' '}
-                      <span className="text-[11px] font-semibold text-zinc-400">LAPS</span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <div className="mt-3 pt-2.5 border-t border-zinc-800/80 space-y-1.5 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="text-zinc-400">Pit Stop Loss</span>
-                  <span className="font-mono font-bold text-amber-300">
-                    {currentLapData?.pit_loss_seconds ?? 20.5}s
-                  </span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-zinc-400">Traffic (18–23s)</span>
-                  <span
-                    className={`font-mono font-bold ${
-                      (currentLapData?.cars_around_pit_exit.length ?? 0) > 0
-                        ? 'text-amber-300'
-                        : 'text-emerald-300'
-                    }`}
-                  >
-                    {currentLapData?.cars_around_pit_exit.length
-                      ? currentLapData.cars_around_pit_exit.map((c) => c.driver_code).join(', ')
-                      : 'CLEAR'}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {/* Card 3: Lap Timing */}
-            <div className="rounded-2xl bg-[#11151F] border border-zinc-800/90 p-4 flex flex-col justify-between relative overflow-hidden">
-              <div className="absolute top-0 left-0 right-0 h-0.5 bg-purple-500" />
-              <div>
-                <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-widest text-zinc-400">
-                  <span>LAP TIMING</span>
-                  <Timer className="w-4 h-4 text-purple-400" />
-                </div>
-                <div className="mt-3">
-                  <div className="text-[10px] uppercase tracking-wider text-zinc-500 font-semibold">
-                    LAST LAP TIME
-                  </div>
-                  <div className="mt-1 text-3xl font-black font-mono tabular-nums text-white">
-                    {currentLapData?.last_lap_time ?? '--:--.---'}
-                  </div>
-                </div>
-              </div>
-
-              <div className="mt-4 pt-2.5 border-t border-zinc-800/80 space-y-1 text-xs">
-                <div className="flex justify-between">
-                  <span className="text-zinc-500">Previous Lap</span>
-                  <span className="font-mono text-zinc-300">
-                    {previousLapData?.last_lap_time ?? '—'}
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-zinc-500">Elapsed Time</span>
-                  <span className="font-mono text-[#00D2BE]">{liveRaceTime}</span>
-                </div>
-              </div>
-            </div>
-
-            {/* Card 4: Weather & Track Status */}
-            <div className="rounded-2xl bg-[#11151F] border border-zinc-800/90 p-4 flex flex-col justify-between relative overflow-hidden">
-              <div
-                className={`absolute top-0 left-0 right-0 h-0.5 ${
-                  currentLapData?.weather?.rainfall ? 'bg-sky-400' : 'bg-amber-400'
-                }`}
-              />
-              <div>
-                <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-widest text-zinc-400">
-                  <span>WEATHER &amp; FLAG</span>
-                  {currentLapData?.weather?.rainfall ? (
-                    <CloudRain className="w-4 h-4 text-sky-400" />
-                  ) : (
-                    <Sun className="w-4 h-4 text-amber-400" />
-                  )}
-                </div>
-
-                <div className="mt-2.5">
-                  <span
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md text-[11px] font-bold border ${
-                      currentLapData?.weather?.rainfall
-                        ? 'bg-sky-500/15 text-sky-300 border-sky-500/40'
-                        : 'bg-zinc-800 text-zinc-300 border-zinc-700'
-                    }`}
-                  >
-                    {currentLapData?.weather?.rainfall ? 'RAINING · WET' : 'NO RAIN · DRYING'}
-                  </span>
-                </div>
-
-                <div className="mt-3 grid grid-cols-3 gap-1.5 text-[11px]">
-                  <div className="bg-zinc-900/80 border border-zinc-800 rounded-lg p-1.5">
-                    <div className="flex items-center gap-1 text-[9px] text-zinc-500">
-                      <Thermometer className="w-2.5 h-2.5" /> TRK
-                    </div>
-                    <div className="font-bold tabular-nums text-zinc-100">
-                      {currentLapData?.weather?.track_temp_c ?? '--'}°C
-                    </div>
-                  </div>
-                  <div className="bg-zinc-900/80 border border-zinc-800 rounded-lg p-1.5">
-                    <div className="flex items-center gap-1 text-[9px] text-zinc-500">
-                      <Droplets className="w-2.5 h-2.5" /> HUM
-                    </div>
-                    <div className="font-bold tabular-nums text-zinc-100">
-                      {currentLapData?.weather?.humidity_pct ?? '--'}%
-                    </div>
-                  </div>
-                  <div className="bg-zinc-900/80 border border-zinc-800 rounded-lg p-1.5">
-                    <div className="flex items-center gap-1 text-[9px] text-zinc-500">
-                      <Wind className="w-2.5 h-2.5" /> WND
-                    </div>
-                    <div className="font-bold tabular-nums text-zinc-100">
-                      {currentLapData?.weather?.wind_speed_ms ?? '--'}m/s
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <div className="mt-3 pt-2 border-t border-zinc-800/80 flex items-start gap-1.5 text-[11px] text-zinc-400">
-                <Flag className="w-3.5 h-3.5 text-zinc-500 shrink-0 mt-0.5" />
-                <span className="line-clamp-2" title={currentLapData?.track_status}>
-                  {currentLapData?.track_status ?? 'GREEN'}
-                </span>
-              </div>
-            </div>
+          {/* Right: F1 Broadcast Points-Zone Leaderboard (P1 - P10) */}
+          <div className="xl:col-span-5">
+            <PointsLeaderboard
+              cars={interpolatedCars}
+              previousCars={previousLapData?.track_cars ?? []}
+              lapNumber={currentLap}
+              tyreCompound={currentLapData?.tyre_compound}
+              tyreAge={currentLapData?.tyre_age}
+              pitLossSeconds={currentLapData?.pit_loss_seconds}
+              gapAhead={currentLapData?.gap_ahead}
+              gapBehind={currentLapData?.gap_behind}
+              hamPosition={currentLapData?.position}
+              prevHamPosition={previousLapData?.position}
+            />
           </div>
         </section>
 

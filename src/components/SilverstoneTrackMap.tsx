@@ -1,21 +1,96 @@
 import { useMemo } from 'react';
-import { CloudRain, Play, Pause, AlertTriangle } from 'lucide-react';
+import {
+  AlertTriangle,
+  CloudRain,
+  Droplets,
+  Pause,
+  Play,
+  Sun,
+  Thermometer,
+  Wind,
+} from 'lucide-react';
 import {
   BUILTIN_SILVERSTONE_POINTS,
   type PitExitCar,
   type TrackCar,
   type TrackPoint,
+  type WeatherData,
 } from '../types/telemetry';
+
+const VIEWBOX_WIDTH = 1000;
+const VIEWBOX_HEIGHT = 600;
 
 interface PathMetrics {
   points: TrackPoint[];
   cumLengths: number[];
   totalLength: number;
   svgPath: string;
+  transform: (pt: TrackPoint) => TrackPoint;
+}
+
+function buildTrackTransform(rawPoints: TrackPoint[]): {
+  pts: TrackPoint[];
+  transform: (pt: TrackPoint) => TrackPoint;
+} {
+  const sourcePts = rawPoints.length >= 12 ? rawPoints : BUILTIN_SILVERSTONE_POINTS;
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const p of sourcePts) {
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+
+  // Rotate portrait circuits 90° counter-clockwise so Silverstone fills the horizontal left panel
+  const isPortrait = maxY - minY > maxX - minX;
+  const orient = (p: TrackPoint): TrackPoint =>
+    isPortrait ? { x: p.y, y: 1000 - p.x } : { x: p.x, y: p.y };
+
+  const oriented = sourcePts.map(orient);
+
+  let oMinX = Infinity;
+  let oMaxX = -Infinity;
+  let oMinY = Infinity;
+  let oMaxY = -Infinity;
+  for (const p of oriented) {
+    if (p.x < oMinX) oMinX = p.x;
+    if (p.x > oMaxX) oMaxX = p.x;
+    if (p.y < oMinY) oMinY = p.y;
+    if (p.y > oMaxY) oMaxY = p.y;
+  }
+
+  const padX = 64;
+  const padY = 58;
+  const spanX = Math.max(oMaxX - oMinX, 1);
+  const spanY = Math.max(oMaxY - oMinY, 1);
+  const scale = Math.min(
+    (VIEWBOX_WIDTH - padX * 2) / spanX,
+    (VIEWBOX_HEIGHT - padY * 2) / spanY
+  );
+
+  const offsetX = (VIEWBOX_WIDTH - spanX * scale) / 2;
+  const offsetY = (VIEWBOX_HEIGHT - spanY * scale) / 2;
+
+  const transform = (p: TrackPoint): TrackPoint => {
+    const op = orient(p);
+    return {
+      x: offsetX + (op.x - oMinX) * scale,
+      y: offsetY + (op.y - oMinY) * scale,
+    };
+  };
+
+  return {
+    pts: sourcePts.map(transform),
+    transform,
+  };
 }
 
 function buildClosedPathMetrics(rawPoints: TrackPoint[]): PathMetrics {
-  const pts = rawPoints.length >= 12 ? rawPoints : BUILTIN_SILVERSTONE_POINTS;
+  const { pts, transform } = buildTrackTransform(rawPoints);
   const closed = [...pts, pts[0]];
   const cumLengths: number[] = [0];
   let total = 0;
@@ -36,6 +111,7 @@ function buildClosedPathMetrics(rawPoints: TrackPoint[]): PathMetrics {
     cumLengths,
     totalLength: Math.max(total, 1),
     svgPath,
+    transform,
   };
 }
 
@@ -79,6 +155,8 @@ function samplePointAtProgress(
 
 interface SilverstoneTrackMapProps {
   trackPoints: TrackPoint[];
+  pitLanePoints?: TrackPoint[];
+  pitBoxPoint?: TrackPoint | null;
   trackSource: string;
   cars: TrackCar[];
   hamLapFraction: number;
@@ -87,11 +165,15 @@ interface SilverstoneTrackMapProps {
   carsAroundPitExit: PitExitCar[];
   isPlaying: boolean;
   isRainfall: boolean;
+  weather?: WeatherData | null;
+  trackStatus?: string;
   lapNumber: number;
 }
 
 export function SilverstoneTrackMap({
   trackPoints,
+  pitLanePoints = [],
+  pitBoxPoint = null,
   trackSource,
   cars,
   hamLapFraction,
@@ -100,9 +182,31 @@ export function SilverstoneTrackMap({
   carsAroundPitExit,
   isPlaying,
   isRainfall,
+  weather,
+  trackStatus,
   lapNumber,
 }: SilverstoneTrackMapProps) {
   const metrics = useMemo(() => buildClosedPathMetrics(trackPoints), [trackPoints]);
+
+  const pitLaneSvgPath = useMemo(() => {
+    if (pitLanePoints.length < 2) return '';
+    return pitLanePoints
+      .map((raw, idx) => {
+        const pt = metrics.transform(raw);
+        return `${idx === 0 ? 'M' : 'L'} ${pt.x.toFixed(1)} ${pt.y.toFixed(1)}`;
+      })
+      .join(' ');
+  }, [metrics, pitLanePoints]);
+
+  const pitStopPos = useMemo(() => {
+    if (pitBoxPoint) {
+      return metrics.transform(pitBoxPoint);
+    }
+    if (pitLanePoints.length >= 2) {
+      return metrics.transform(pitLanePoints[Math.floor(pitLanePoints.length / 2)]);
+    }
+    return samplePointAtProgress(metrics, 0.015);
+  }, [metrics, pitBoxPoint, pitLanePoints]);
 
   const refLapSec = Math.max(82, lapDurationSeconds || 94);
   const startFinishPos = useMemo(() => samplePointAtProgress(metrics, 0), [metrics]);
@@ -119,7 +223,7 @@ export function SilverstoneTrackMap({
       const carFraction = hamLapFraction - car.gap_to_ham_s / refLapSec;
       const pt = samplePointAtProgress(metrics, carFraction);
       const offsetSign = index % 2 === 0 ? 1 : -1;
-      const offsetDist = car.is_hamilton ? 22 : 16;
+      const offsetDist = car.is_hamilton ? 21 : 15;
       return {
         ...car,
         x: pt.x,
@@ -134,7 +238,7 @@ export function SilverstoneTrackMap({
   const hamCar = positionedCars.find((c) => c.is_hamilton);
 
   return (
-    <div className="rounded-2xl bg-[#0D111A] border border-zinc-800/90 p-4 sm:p-5 flex flex-col justify-between relative overflow-hidden h-full min-h-[470px]">
+    <div className="rounded-2xl bg-[#0D111A] border border-zinc-800/90 p-4 sm:p-5 flex flex-col justify-between relative overflow-hidden h-full min-h-[540px] lg:min-h-[590px]">
       {/* Subtle Blueprint Grid Overlay */}
       <div
         className="pointer-events-none absolute inset-0 opacity-20"
@@ -145,47 +249,96 @@ export function SilverstoneTrackMap({
         }}
       />
 
-      {/* Map Header HUD */}
-      <div className="relative z-10 flex flex-wrap items-center justify-between gap-2">
+      {/* Map Header HUD: Title (Top-Left) + Integrated Weather & Status (Top-Right) */}
+      <div className="relative z-10 flex flex-wrap items-start justify-between gap-3">
         <div>
           <div className="flex items-center gap-2 text-[11px] font-bold tracking-[0.2em] uppercase text-[#00D2BE]">
             <span>LIVE TRACK RADAR · SILVERSTONE GP</span>
             <span className="text-zinc-600">•</span>
             <span className="text-zinc-400">20 CARS</span>
           </div>
-          <div className="text-xs text-zinc-400 mt-0.5 flex items-center gap-2">
+          <div className="text-xs text-zinc-400 mt-1 flex flex-wrap items-center gap-2">
             <span>Lap {lapNumber} Live Gaps</span>
             <span className="text-zinc-600">|</span>
             <span className="font-mono text-[11px] text-zinc-500">{trackSource}</span>
+            {trackStatus && (
+              <>
+                <span className="text-zinc-600 hidden sm:inline">|</span>
+                <span
+                  className="text-[11px] text-zinc-400 truncate max-w-[260px]"
+                  title={trackStatus}
+                >
+                  {trackStatus}
+                </span>
+              </>
+            )}
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          {isRainfall && (
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-sky-500/15 border border-sky-500/40 text-sky-300 text-[11px] font-bold">
-              <CloudRain className="w-3.5 h-3.5" /> WET TRACK
+        {/* Top-Right Integrated Weather + Sim Status Widget */}
+        <div className="flex flex-col items-end gap-1.5 ml-auto">
+          <div className="flex items-center gap-2 rounded-xl bg-[#090B10]/90 backdrop-blur-md border border-zinc-800/90 px-3 py-1.5 shadow-lg">
+            <span
+              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-bold border ${
+                isRainfall
+                  ? 'bg-sky-500/15 text-sky-300 border-sky-500/40'
+                  : 'bg-amber-400/10 text-amber-300 border-amber-400/35'
+              }`}
+            >
+              {isRainfall ? (
+                <CloudRain className="w-3.5 h-3.5 text-sky-400" />
+              ) : (
+                <Sun className="w-3.5 h-3.5 text-amber-400" />
+              )}
+              <span>{isRainfall ? 'RAIN · WET' : 'DRY · CLEAR'}</span>
             </span>
-          )}
-          <span
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-bold uppercase tracking-wider ${
-              isPlaying
-                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-            }`}
-          >
-            {isPlaying ? <Play className="w-3 h-3 fill-current" /> : <Pause className="w-3 h-3" />}
-            {isPlaying ? 'LIVE SIM' : 'PAUSED'}
-          </span>
+
+            <div className="h-4 w-px bg-zinc-800" />
+
+            <div className="flex items-center gap-2.5 text-[11px] font-mono tabular-nums text-zinc-200">
+              <span className="inline-flex items-center gap-1" title="Track Temperature">
+                <Thermometer className="w-3 h-3 text-rose-400" />
+                <span className="text-zinc-400">TRK</span>
+                <span className="font-bold">{weather?.track_temp_c ?? '--'}°C</span>
+              </span>
+              <span className="hidden sm:inline-flex items-center gap-1" title="Air Temperature">
+                <span className="text-zinc-400">AIR</span>
+                <span className="font-bold">{weather?.air_temp_c ?? '--'}°C</span>
+              </span>
+              <span className="inline-flex items-center gap-1" title="Humidity">
+                <Droplets className="w-3 h-3 text-sky-400" />
+                <span className="font-bold">{weather?.humidity_pct ?? '--'}%</span>
+              </span>
+              <span className="hidden md:inline-flex items-center gap-1" title="Wind Speed">
+                <Wind className="w-3 h-3 text-teal-300" />
+                <span className="font-bold">{weather?.wind_speed_ms ?? '--'}m/s</span>
+              </span>
+            </div>
+
+            <div className="h-4 w-px bg-zinc-800" />
+
+            <span
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-bold uppercase tracking-wider ${
+                isPlaying
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+              }`}
+            >
+              {isPlaying ? <Play className="w-2.5 h-2.5 fill-current" /> : <Pause className="w-2.5 h-2.5" />}
+              {isPlaying ? 'LIVE' : 'PAUSED'}
+            </span>
+          </div>
         </div>
       </div>
 
-      {/* SVG Track Map */}
-      <div className="relative z-10 flex-1 flex items-center justify-center my-2">
+      {/* Landscape SVG Track Map filling the entire left panel */}
+      <div className="relative z-10 flex-1 flex items-center justify-center my-2 min-h-[340px]">
         <svg
-          viewBox="0 0 1000 1000"
-          className="w-full max-h-[430px] select-none overflow-visible"
+          viewBox={`0 0 ${VIEWBOX_WIDTH} ${VIEWBOX_HEIGHT}`}
+          preserveAspectRatio="xMidYMid meet"
+          className="w-full h-full select-none overflow-visible"
           role="img"
-          aria-label="Silverstone Top-Down Track Map with 20 F1 Cars"
+          aria-label="Silverstone Horizontal Top-Down Track Map with 20 F1 Cars"
         >
           <defs>
             <filter id="hamGlow" x="-60%" y="-60%" width="220%" height="220%">
@@ -202,7 +355,7 @@ export function SilverstoneTrackMap({
             d={metrics.svgPath}
             fill="none"
             stroke="#1E293B"
-            strokeWidth="32"
+            strokeWidth="30"
             strokeLinejoin="round"
             strokeLinecap="round"
           />
@@ -211,7 +364,7 @@ export function SilverstoneTrackMap({
             d={metrics.svgPath}
             fill="none"
             stroke="#0F172A"
-            strokeWidth="20"
+            strokeWidth="19"
             strokeLinejoin="round"
             strokeLinecap="round"
           />
@@ -221,50 +374,134 @@ export function SilverstoneTrackMap({
             fill="none"
             stroke={isRainfall ? '#38BDF8' : '#475569'}
             strokeOpacity={isRainfall ? 0.55 : 0.75}
-            strokeWidth="3.5"
+            strokeWidth="3.2"
             strokeLinejoin="round"
             strokeLinecap="round"
           />
 
+          {/* Pit Lane Branch (Entry -> Pit Box -> Exit) */}
+          {pitLaneSvgPath && (
+            <g>
+              <path
+                d={pitLaneSvgPath}
+                fill="none"
+                stroke="#1E293B"
+                strokeWidth="12"
+                strokeLinejoin="round"
+                strokeLinecap="round"
+              />
+              <path
+                d={pitLaneSvgPath}
+                fill="none"
+                stroke="#0B1220"
+                strokeWidth="7.5"
+                strokeLinejoin="round"
+                strokeLinecap="round"
+              />
+              <path
+                d={pitLaneSvgPath}
+                fill="none"
+                stroke="#F59E0B"
+                strokeOpacity="0.65"
+                strokeWidth="2"
+                strokeDasharray="6 5"
+                strokeLinejoin="round"
+                strokeLinecap="round"
+              />
+            </g>
+          )}
+
           {/* Start/Finish Marker */}
           <g transform={`translate(${startFinishPos.x}, ${startFinishPos.y})`}>
             <line
-              x1={-startFinishPos.nx * 16}
-              y1={-startFinishPos.ny * 16}
-              x2={startFinishPos.nx * 16}
-              y2={startFinishPos.ny * 16}
+              x1={-startFinishPos.nx * 15}
+              y1={-startFinishPos.ny * 15}
+              x2={startFinishPos.nx * 15}
+              y2={startFinishPos.ny * 15}
               stroke="#F8FAFC"
               strokeWidth="4"
               strokeDasharray="4 3"
             />
             <text
-              x={startFinishPos.nx * 26}
-              y={startFinishPos.ny * 26}
+              x={-startFinishPos.nx * 25}
+              y={-startFinishPos.ny * 25}
               textAnchor="middle"
               dominantBaseline="middle"
-              className="fill-zinc-400 font-mono text-[18px] font-bold"
+              className="fill-zinc-400 font-mono text-[14px] font-bold"
+              style={{ paintOrder: 'stroke', stroke: '#090B10', strokeWidth: 4 }}
             >
               S/F
             </text>
           </g>
 
-          {/* HAM Projected Pit Exit Ghost Marker (-20.5s) */}
-          <g transform={`translate(${pitExitPos.x}, ${pitExitPos.y})`}>
+          {/* Fixed Pit Stop / Mercedes Pit Box Marker */}
+          <g transform={`translate(${pitStopPos.x}, ${pitStopPos.y})`}>
             <circle
               r="14"
-              fill="none"
+              fill="#F59E0B"
+              fillOpacity="0.16"
               stroke="#F59E0B"
+              strokeWidth="2"
+            />
+            <rect
+              x="-6"
+              y="-6"
+              width="12"
+              height="12"
+              rx="3"
+              fill="#F59E0B"
+              stroke="#090B10"
+              strokeWidth="2"
+            />
+            <text
+              x="0"
+              y="0.5"
+              textAnchor="middle"
+              dominantBaseline="middle"
+              className="fill-zinc-950 font-mono text-[9px] font-black"
+            >
+              P
+            </text>
+            <rect
+              x="-37"
+              y="-36"
+              width="74"
+              height="17"
+              rx="5"
+              fill="#090B10"
+              fillOpacity="0.92"
+              stroke="#F59E0B"
+              strokeWidth="1.5"
+            />
+            <text
+              x="0"
+              y="-27"
+              textAnchor="middle"
+              dominantBaseline="middle"
+              className="fill-amber-300 font-mono text-[11px] font-black tracking-wider"
+            >
+              PIT STOP
+            </text>
+          </g>
+
+          {/* HAM Projected Pit Rejoin Ghost Marker (-20.5s) */}
+          <g transform={`translate(${pitExitPos.x}, ${pitExitPos.y})`}>
+            <circle
+              r="13"
+              fill="none"
+              stroke="#00D2BE"
               strokeWidth="2.5"
               strokeDasharray="5 4"
               opacity="0.85"
             />
             <text
               x={0}
-              y={-22}
+              y={-21}
               textAnchor="middle"
-              className="fill-amber-300 font-mono text-[17px] font-bold"
+              className="fill-[#00D2BE] font-mono text-[13px] font-bold"
+              style={{ paintOrder: 'stroke', stroke: '#090B10', strokeWidth: 4 }}
             >
-              PIT EXIT (-{pitLossSeconds}s)
+              REJOIN (-{pitLossSeconds}s)
             </text>
           </g>
 
@@ -274,7 +511,7 @@ export function SilverstoneTrackMap({
               <circle
                 cx={car.x}
                 cy={car.y}
-                r="8.5"
+                r="8"
                 fill={car.team_color}
                 stroke="#090B10"
                 strokeWidth="2.5"
@@ -284,7 +521,7 @@ export function SilverstoneTrackMap({
                 y={car.labelY}
                 textAnchor="middle"
                 dominantBaseline="middle"
-                className="fill-zinc-200 font-mono text-[17px] font-bold"
+                className="fill-zinc-200 font-mono text-[15px] font-bold"
                 style={{ paintOrder: 'stroke', stroke: '#090B10', strokeWidth: 4 }}
               >
                 {car.driver_code}
@@ -296,10 +533,10 @@ export function SilverstoneTrackMap({
           {hamCar && (
             <g transform={`translate(${hamCar.x}, ${hamCar.y})`} filter="url(#hamGlow)">
               {/* Outer pulsing fluorescent ring */}
-              <circle r="24" fill="none" stroke="#A3E635" strokeWidth="3" opacity="0.75">
+              <circle r="22" fill="none" stroke="#A3E635" strokeWidth="3" opacity="0.75">
                 <animate
                   attributeName="r"
-                  values="15;30;15"
+                  values="14;28;14"
                   dur="1.4s"
                   repeatCount="indefinite"
                 />
@@ -311,19 +548,19 @@ export function SilverstoneTrackMap({
                 />
               </circle>
               {/* Inner bright glow */}
-              <circle r="16" fill="#A3E635" fillOpacity="0.22" />
+              <circle r="15" fill="#A3E635" fillOpacity="0.22" />
               {/* HAM Car Marker */}
               <circle
-                r="11.5"
+                r="11"
                 fill="#A3E635"
                 stroke="#090B10"
                 strokeWidth="3"
               />
               <rect
-                x="-30"
-                y="-39"
-                width="60"
-                height="22"
+                x="-28"
+                y="-36"
+                width="56"
+                height="20"
                 rx="6"
                 fill="#A3E635"
                 stroke="#090B10"
@@ -331,10 +568,10 @@ export function SilverstoneTrackMap({
               />
               <text
                 x="0"
-                y="-27"
+                y="-25"
                 textAnchor="middle"
                 dominantBaseline="middle"
-                className="fill-zinc-950 font-mono text-[16px] font-black"
+                className="fill-zinc-950 font-mono text-[14px] font-black"
               >
                 HAM
               </text>
